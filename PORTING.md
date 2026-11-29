@@ -160,7 +160,13 @@ Without `rxdma1` the monitor filter goes to the `HAL_RXDMA_BUF` rings, which als
 data RX of the other vdevs: with it, ping through a connected station lost 100%.
 `ath11k_dp_tx_htt_monitor_rx_buf_ring_config` sets it only without a STA or AP vif
 (`ath11k_mac_monitor_wants_full_rx`; the P2P device does not count). Adding or removing such
-a vif switches the filter of a started monitor. AP traffic with a client was not tested.
+a vif switches the filter of a started monitor.
+With the rings unchanged the monitor sees only what the STA or AP vif transmits. Tested with
+one AP client: no ping loss with the default filter, and for an AP started after monitor-only
+use. With the full filter forced on, the AP received nothing, and it did not recover after
+the filter was removed, only after an AP restart. The restored ring filter itself is not the
+cause (a STA, and an AP started later, work with it); which AP or peer state breaks is not
+known.
 `ath11k_mac_get_arvif` does not warn for the monitor helper and internal monitor vdevs.
 
 ### 17. Unicast data and control through the datapath (`mac.c`, `dp_tx.c`, `wmi.c`)
@@ -175,6 +181,15 @@ status DROP. Measured: waiting for the response of a following WMI command
 500 us still dropped one of 300; the barrier plus 2000 us or more, and a plain 3000 us
 sleep, dropped none of 300. The driver uses the barrier plus `ATH11K_MON_TX_SETTLE_US`
 (3000): 860 of 860 and 637 of 637 data frames ACKed.
+
+### 18. Retry limit of injected control frames (`wmi.c`, `core.c`)
+RTS is answered by CTS, not ACK, so the hardware repeats it (about 16 transmissions with WMI
+TX, about 12 through the datapath). `ath11k_wmi_mgmt_send` sets `tx_params_valid` and appends
+`struct wmi_mgmt_send_params` (`WMI_TAG_TX_SEND_PARAMS`) with only
+`WMI_TX_PARAMS_DWORD0_RETRY_LIMIT`, for control frames of a monitor vif. The frame TLV length
+is then rounded up to 4. Measured: limit N gives N+1 transmissions (1, 2, 4, 8), 15 gives 16,
+0 is the firmware default. Without effect with value 1: pdev `CTRL_RETRY_LIMIT` and
+`MGMT_RETRY_LIMIT`, vdev `NON_AGG_SW_RETRY_TH` and `RC_NUM_RETRIES`.
 
 ## Debugging hangs
 Make the kernel panic and store the log in EFI pstore instead of freezing:

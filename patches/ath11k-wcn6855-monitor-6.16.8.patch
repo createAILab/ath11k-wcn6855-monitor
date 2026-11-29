@@ -1,7 +1,7 @@
 diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/wireless/ath/ath11k/core.c
 --- a/drivers/net/wireless/ath/ath11k/core.c
 +++ b/drivers/net/wireless/ath/ath11k/core.c
-@@ -37,6 +37,54 @@
+@@ -37,6 +37,58 @@
  module_param_named(ftm_mode, ath11k_ftm_mode, bool, 0444);
  MODULE_PARM_DESC(ftm_mode, "Boots up in factory test mode");
  
@@ -47,7 +47,11 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/
 +
 +bool ath11k_monitor_conc_rx_filter;
 +module_param_named(monitor_conc_rx_filter, ath11k_monitor_conc_rx_filter, bool, 0644);
-+MODULE_PARM_DESC(monitor_conc_rx_filter, "Set the monitor mode rx ring filter even with an active STA or AP vif (breaks station rx on WCN6855)");
++MODULE_PARM_DESC(monitor_conc_rx_filter, "Set the monitor mode rx ring filter even with an active STA or AP vif (stops their data rx on WCN6855; an AP with clients then needs a restart)");
++
++unsigned int ath11k_monitor_tx_ctl_retry = 1;
++module_param_named(monitor_tx_ctl_retry, ath11k_monitor_tx_ctl_retry, uint, 0644);
++MODULE_PARM_DESC(monitor_tx_ctl_retry, "Retry limit of a monitor control frame sent with WMI TX (monitor_tx_ctl=1): 1-15, 0 firmware default");
 +
 +bool ath11k_monitor_tx_debug;
 +module_param_named(monitor_tx_debug, ath11k_monitor_tx_debug, bool, 0644);
@@ -56,7 +60,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/
  static const struct ath11k_hw_params ath11k_hw_params[] = {
  	{
  		.hw_rev = ATH11K_HW_IPQ8074,
-@@ -427,7 +475,7 @@
+@@ -427,7 +479,7 @@
  					BIT(NL80211_IFTYPE_P2P_DEVICE) |
  					BIT(NL80211_IFTYPE_P2P_CLIENT) |
  					BIT(NL80211_IFTYPE_P2P_GO),
@@ -65,7 +69,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/
  		.full_monitor_mode = false,
  		.supports_shadow_regs = true,
  		.idle_ps = true,
-@@ -516,7 +564,7 @@
+@@ -516,7 +568,7 @@
  					BIT(NL80211_IFTYPE_P2P_DEVICE) |
  					BIT(NL80211_IFTYPE_P2P_CLIENT) |
  					BIT(NL80211_IFTYPE_P2P_GO),
@@ -74,7 +78,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/
  		.supports_shadow_regs = true,
  		.idle_ps = true,
  		.supports_sta_ps = true,
-@@ -2202,6 +2250,7 @@
+@@ -2202,6 +2254,7 @@
  static int ath11k_core_reconfigure_on_crash(struct ath11k_base *ab)
  {
  	int ret;
@@ -82,7 +86,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/
  
  	mutex_lock(&ab->core_lock);
  	ath11k_thermal_unregister(ab);
-@@ -2227,6 +2276,13 @@
+@@ -2227,6 +2280,13 @@
  	if (ret)
  		goto err_hal_srng_deinit;
  
@@ -96,7 +100,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/
  	clear_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
  
  	return 0;
-@@ -2321,6 +2377,7 @@
+@@ -2321,6 +2381,7 @@
  		complete(&ar->vdev_delete_done);
  		complete(&ar->bss_survey_done);
  		complete(&ar->thermal.wmi_sync);
@@ -104,7 +108,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/
  
  		wake_up(&ar->dp.tx_empty_waitq);
  		idr_for_each(&ar->txmgmt_idr,
-@@ -2329,6 +2386,12 @@
+@@ -2329,6 +2390,12 @@
  		wake_up(&ar->txmgmt_empty_waitq);
  
  		ar->monitor_vdev_id = -1;
@@ -120,7 +124,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/
 diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
 --- a/drivers/net/wireless/ath/ath11k/core.h
 +++ b/drivers/net/wireless/ath/ath11k/core.h
-@@ -58,6 +58,40 @@
+@@ -58,6 +58,41 @@
  
  extern unsigned int ath11k_frame_mode;
  extern bool ath11k_ftm_mode;
@@ -132,6 +136,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/
 +extern unsigned int ath11k_monitor_tx_helper;
 +extern bool ath11k_monitor_tx_unicast;
 +extern bool ath11k_monitor_tx_debug;
++extern unsigned int ath11k_monitor_tx_ctl_retry;
 +extern unsigned int ath11k_monitor_tx_data;
 +extern unsigned int ath11k_monitor_tx_ctl;
 +extern bool ath11k_monitor_conc_rx_filter;
@@ -161,7 +166,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/
  
  #define ATH11K_SCAN_TIMEOUT_HZ (20 * HZ)
  
-@@ -111,6 +145,7 @@
+@@ -111,6 +146,7 @@
  enum ath11k_skb_flags {
  	ATH11K_SKB_HW_80211_ENCAP = BIT(0),
  	ATH11K_SKB_CIPHER_SET = BIT(1),
@@ -169,7 +174,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/
  };
  
  struct ath11k_skb_cb {
-@@ -768,6 +803,31 @@
+@@ -768,6 +804,31 @@
  	u32 last_ppdu_id;
  	u32 cached_ppdu_id;
  	int monitor_vdev_id;
@@ -551,7 +556,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/dp_tx.c b/drivers/net
  	if (unlikely(!rcu_access_pointer(ab->pdevs_active[ar->pdev_idx]))) {
  		ieee80211_free_txskb(ar->hw, msdu);
  		return;
-@@ -1183,6 +1249,63 @@
+@@ -1183,6 +1249,64 @@
  	return 0;
  }
  
@@ -572,7 +577,8 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/dp_tx.c b/drivers/net
 +
 +/* Chips without rxdma1: the HAL_RXDMA_BUF rings carry the rx of all vdevs.
 + * full_rx sets the monitor filter on them, which receives all 802.11 frames
-+ * but breaks the rx of a STA vdev (an AP vdev uses the same rings). Otherwise put them back to full-size
++ * but stops the data rx of a STA or AP vdev. An AP with an associated station
++ * did not recover when the filter was removed again, only after an AP restart. Otherwise put them back to full-size
 + * buffers and filter-pass data only; without that station rx keeps getting
 + * 1024-byte split monitor buffers (WARN in ath11k_dp_rx_msdu_coalesce/undecap).
 + */
@@ -615,7 +621,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/dp_tx.c b/drivers/net
  int ath11k_dp_tx_htt_monitor_mode_ring_config(struct ath11k *ar, bool reset)
  {
  	struct ath11k_pdev_dp *dp = &ar->dp;
-@@ -1201,40 +1324,22 @@
+@@ -1201,40 +1325,23 @@
  
  	ring_id = dp->rxdma_mon_buf_ring.refill_buf_ring.ring_id;
  
@@ -654,13 +660,15 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/dp_tx.c b/drivers/net
 -							       1024,
 -							       &tlv_filter);
 -		}
+-	}
 +	} else if (!reset && ath11k_mac_monitor_wants_full_rx(ar)) {
 +		ret = ath11k_dp_tx_htt_monitor_rx_buf_ring_config(ar, true);
 +	} else if (ar->monitor_rx_ring_filtered) {
 +		ret = ath11k_dp_tx_htt_monitor_rx_buf_ring_config(ar, false);
- 	}
-+	/* else: with a STA or AP vif the HAL_RXDMA_BUF rings stay unchanged,
-+	 * the monitor interface then gets the frames received for that vdev.
++	}
++	/* else: with a STA or AP vif the HAL_RXDMA_BUF rings stay unchanged.
++	 * The monitor interface then sees the frames which that vif transmits,
++	 * not the ones it receives.
 +	 */
  
  	if (ret)
@@ -2159,7 +2167,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/wmi.c b/drivers/net/w
  	struct ath11k_base *ab = ar->ab;
  	u32 freq = 0;
  
-@@ -647,6 +648,13 @@
+@@ -647,18 +648,57 @@
  	    (info->flags & IEEE80211_TX_CTL_TX_OFFCHAN))
  		freq = ar->scan.roc_freq;
  
@@ -2173,7 +2181,40 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/wmi.c b/drivers/net/w
  	return freq;
  }
  
-@@ -654,7 +662,6 @@
++/* Retry limit for a control frame of a monitor vif, 0: firmware default. The
++ * response to e.g. RTS is CTS, not ACK, so the firmware otherwise repeats the
++ * frame up to its own limit (about 16 transmissions on WCN6855). With a limit
++ * of N the frame is sent N + 1 times.
++ */
++static u32 ath11k_wmi_mgmt_tx_retry_limit(struct sk_buff *frame)
++{
++	struct ieee80211_vif *vif = ATH11K_SKB_CB(frame)->vif;
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)frame->data;
++
++	if (!vif || vif->type != NL80211_IFTYPE_MONITOR ||
++	    !ieee80211_is_ctl(hdr->frame_control))
++		return 0;
++
++	return min_t(u32, READ_ONCE(ath11k_monitor_tx_ctl_retry),
++		     FIELD_MAX(WMI_TX_PARAMS_DWORD0_RETRY_LIMIT));
++}
++
++/* struct wmi_mgmt_send_params after the frame. Only the retry limit is set,
++ * zero fields keep the firmware defaults.
++ */
++static void ath11k_wmi_mgmt_put_tx_params(void *ptr, u32 retry_limit)
++{
++	struct wmi_mgmt_send_params *params = ptr;
++
++	memset(params, 0, sizeof(*params));
++	params->tlv_header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_TX_SEND_PARAMS) |
++			     FIELD_PREP(WMI_TLV_LEN,
++					sizeof(*params) - TLV_HDR_SIZE);
++	params->tx_params_dword0 = FIELD_PREP(WMI_TX_PARAMS_DWORD0_RETRY_LIMIT,
++					      retry_limit);
++}
++
+ int ath11k_wmi_mgmt_send(struct ath11k *ar, u32 vdev_id, u32 buf_id,
  			 struct sk_buff *frame)
  {
  	struct ath11k_pdev_wmi *wmi = ar->wmi;
@@ -2181,7 +2222,25 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/wmi.c b/drivers/net/w
  	struct wmi_mgmt_send_cmd *cmd;
  	struct wmi_tlv *frame_tlv;
  	struct sk_buff *skb;
-@@ -675,7 +682,7 @@
+-	u32 buf_len;
++	u32 buf_len, tlv_len, retry_limit;
+ 	int ret, len;
+ 
+ 	buf_len = frame->len < WMI_MGMT_SEND_DOWNLD_LEN ?
+@@ -666,6 +706,12 @@
+ 
+ 	len = sizeof(*cmd) + sizeof(*frame_tlv) + roundup(buf_len, 4);
+ 
++	/* a following TLV has to start 4 byte aligned */
++	retry_limit = ath11k_wmi_mgmt_tx_retry_limit(frame);
++	tlv_len = retry_limit ? roundup(buf_len, 4) : buf_len;
++	if (retry_limit)
++		len += sizeof(struct wmi_mgmt_send_params);
++
+ 	skb = ath11k_wmi_alloc_skb(wmi->wmi_ab, len);
+ 	if (!skb)
+ 		return -ENOMEM;
+@@ -675,21 +721,25 @@
  			  FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
  	cmd->vdev_id = vdev_id;
  	cmd->desc_id = buf_id;
@@ -2190,7 +2249,27 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/wmi.c b/drivers/net/w
  	cmd->paddr_lo = lower_32_bits(ATH11K_SKB_CB(frame)->paddr);
  	cmd->paddr_hi = upper_32_bits(ATH11K_SKB_CB(frame)->paddr);
  	cmd->frame_len = frame->len;
-@@ -5957,6 +5964,9 @@
+ 	cmd->buf_len = buf_len;
+-	cmd->tx_params_valid = 0;
++	cmd->tx_params_valid = !!retry_limit;
+ 
+ 	frame_tlv = (struct wmi_tlv *)(skb->data + sizeof(*cmd));
+ 	frame_tlv->header = FIELD_PREP(WMI_TLV_TAG, WMI_TAG_ARRAY_BYTE) |
+-			    FIELD_PREP(WMI_TLV_LEN, buf_len);
++			    FIELD_PREP(WMI_TLV_LEN, tlv_len);
+ 
+ 	memcpy(frame_tlv->value, frame->data, buf_len);
+ 
+ 	ath11k_ce_byte_swap(frame_tlv->value, buf_len);
+ 
++	if (retry_limit)
++		ath11k_wmi_mgmt_put_tx_params(frame_tlv->value + tlv_len,
++					      retry_limit);
++
+ 	ret = ath11k_wmi_cmd_send(wmi, skb, WMI_MGMT_TX_SEND_CMDID);
+ 	if (ret) {
+ 		ath11k_warn(ar->ab,
+@@ -5957,6 +6007,9 @@
  	idr_remove(&ar->txmgmt_idr, tx_compl_param->desc_id);
  	spin_unlock_bh(&ar->txmgmt_idr_lock);
  
@@ -2200,7 +2279,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/wmi.c b/drivers/net/w
  	skb_cb = ATH11K_SKB_CB(msdu);
  	dma_unmap_single(ar->ab->dev, skb_cb->paddr, msdu->len, DMA_TO_DEVICE);
  
-@@ -5969,6 +5979,16 @@
+@@ -5969,6 +6022,16 @@
  			info->status.ack_signal = tx_compl_param->ack_rssi;
  	}
  
@@ -2217,7 +2296,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/wmi.c b/drivers/net/w
  	ieee80211_tx_status_irqsafe(ar->hw, msdu);
  
  	num_mgmt = atomic_dec_if_positive(&ar->num_pending_mgmt_tx);
-@@ -8439,6 +8459,7 @@
+@@ -8439,6 +8502,7 @@
  	}
  
  	ath11k_thermal_event_temperature(ar, ev->temp);

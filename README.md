@@ -24,15 +24,16 @@ monitor injection (unicast, control and data frames are opt-in).** English summa
 | Приём, 5 ГГц, каналы 36-48 | ✅ кадры на всех четырёх (beacon пойманы на 44) |
 | Приём, DFS-канал 100 (только пассивный) | ✅ |
 | Смена канала и диапазона, в том числе после AP или подключения к сети | ✅ с `tools/mon.sh` (см. ниже) |
-| Смешанный поток MGMT + RTS + DATA, 300 с | ✅ 1911 из 1911 со статусом отправки, `dmesg` без сообщений |
+| Смешанный поток MGMT + RTS + DATA, 300 с | ✅ 1859 из 1859 со статусом отправки, `dmesg` без сообщений |
 | Unicast management (`monitor_tx_unicast=1`) | ✅ 637/637 подтверждены ACK |
 | DATA через datapath (`monitor_tx_data=1`) | ✅ 860/860 и 637/637 подтверждены ACK |
-| Control, RTS (`monitor_tx_ctl=1` или `2`) | ✅ точка отвечает CTS; см. «повторы» |
+| Control, RTS (`monitor_tx_ctl=1` или `2`) | ✅ точка отвечает CTS. Через `WMI TX` (`1`) не больше 2 передач на RTS; см. «повторы» |
 | Отправка на 5 ГГц | ❌ `No IR`, отклоняет `mac80211` |
 | 6 ГГц, 5975 МГц, домен `FR`: отправка MGMT/RTS/DATA | ⚠️ статус отправки есть, ACK нет: приёмника не было |
 | 6 ГГц, приём | ❓ 0 кадров на 24 каналах; ни одна соседняя точка не объявляет 6 ГГц BSS |
-| `STA` + monitor | `STA` работает (0% потерь ping), monitor видит только кадры своего `STA` |
-| `AP` + monitor | фильтр не меняется, ошибок нет; обмен `AP` с клиентом не проверялся |
+| `STA` + monitor | `STA` работает (0% потерь ping). Monitor видит только копии кадров, которые передаёт `STA`; принятых нет |
+| `AP` + monitor, один клиент | ✅ 0% потерь ping (56 и 1400 байт) без monitor и с ним. Monitor видит только переданные `AP` кадры |
+| `AP`, поднятый после одиночного monitor | ✅ 0% потерь ping у клиента |
 
 Проверялось на более ранней ревизии и не повторялось: `aireplay-ng --test`,
 цикл `airmon-ng`, перебор частот `soak.sh`.
@@ -43,9 +44,14 @@ monitor injection (unicast, control and data frames are opt-in).** English summa
   `monitor_tx_ctl` отправляются только broadcast management-кадры. Защищённые data-кадры
   отбрасываются.
 - **Повторы.** Одноадресный кадр без ACK оборудование повторяет. На RTS точка отвечает CTS,
-  а не ACK, поэтому один инжектированный RTS уходит в эфир около 16 раз
-  (`monitor_tx_ctl=1`) или около 12 раз (`2`, медианы по числу принятых CTS).
-  Параметры TX в `WMI` драйвер не передаёт.
+  а не ACK, поэтому без ограничения один RTS уходит в эфир около 16 раз. Для control через
+  `WMI TX` лимит задаётся параметрами TX самого кадра (`monitor_tx_ctl_retry`, по умолчанию 1):
+  кадр передаётся N+1 раз. Медиана CTS на RTS: 2 вместо 14. Обратная сторона: при плохом
+  приёме ответ приходит реже (в серии из 100 RTS CTS получен на 93). Для datapath
+  (`monitor_tx_ctl=2`, около 12 передач) такой настройки не найдено: параметры
+  `WMI_PDEV_PARAM_CTRL_RETRY_LIMIT`, `MGMT_RETRY_LIMIT`,
+  `WMI_VDEV_PARAM_NON_AGG_SW_RETRY_TH` и `RC_NUM_RETRIES` со значением 1 не действовали ни на
+  один из путей.
 - **Статус отправки `WMI`.** 0 получали на подтверждённые ACK кадры, 3 на кадры без ACK,
   1 изредка (RTS, и с CTS, и без). В исходниках ядра названий кодов нет. По нумерации
   `WMI_MGMT_TX_COMP_TYPE_*` драйвера Qualcomm `qcacld` это OK, DISCARD (1) и NO_ACK (3).
@@ -58,9 +64,13 @@ monitor injection (unicast, control and data frames are opt-in).** English summa
   проходит без ошибки. `STA` на тот же канал этого не меняет.
 - **DFS.** Только приём. Передача и вспомогательный vdev на таких каналах не запускаются.
 - **`STA` или `AP` вместе с monitor.** Полный фильтр monitor ставится на те же кольца
-  `HAL_RXDMA_BUF`, по которым идут данные `STA`: с ним ping через `STA` теряет 100%.
-  Поэтому при `STA` или `AP` кольца не меняются.
-  `monitor_conc_rx_filter=1` принудительно включает полный фильтр.
+  `HAL_RXDMA_BUF`, по которым принимаются данные `STA` и `AP`: с ним ping теряет 100% (проверено
+  и для `STA`, и для клиента `AP`). Поэтому при `STA` или `AP` кольца не меняются, а monitor
+  видит только переданные ими кадры.
+  `monitor_conc_rx_filter=1` принудительно включает полный фильтр. **`AP` с подключённым
+  клиентом после этого не восстанавливается** и после удаления monitor: помогает перезапуск
+  `AP`, драйвер перезагружать не нужно. `STA` в той же проверке восстановился сразу. Какое
+  состояние `AP` нарушается, не выяснено.
 - **Смена канала после `AP` или подключения к сети.** `mac80211` (6.16) передаёт кадр
   monitor-интерфейсу, только если частота совпадает с `chanreq` его netdev, а у бывшего
   `AP`/`STA` netdev он остаётся от прежнего канала. Это не ошибка `ath11k`.
@@ -108,7 +118,8 @@ sudo ./tx_probe wlan0 <addr1> mgmt|ctl|data
 | `monitor_tx_unicast` | N | отправлять unicast management-кадры (экспериментально) |
 | `monitor_tx_data` | 0 | unicast data через datapath: 0 выкл, 1 `tcl_metadata` vdev, 2 `tcl_metadata` peer |
 | `monitor_tx_ctl` | 0 | unicast control: 0 выкл, 1 через `WMI TX`, 2 через datapath |
-| `monitor_conc_rx_filter` | N | полный фильтр monitor даже при `STA`/`AP` (ломает приём данных `STA`) |
+| `monitor_tx_ctl_retry` | 1 | лимит повторов control через `WMI TX`: 1-15, 0 — по умолчанию прошивки |
+| `monitor_conc_rx_filter` | N | отладка: полный фильтр monitor даже при `STA`/`AP` (останавливает приём их данных) |
 | `monitor_tx_debug` | N | писать в `dmesg` статус отправки; при остановке monitor ещё счётчики TX и ресурсов |
 | `monitor_passive` | N | запускать monitor пассивным на всех каналах |
 | `monitor_recreate` | N | пересоздавать monitor vdev при каждом запуске |
@@ -138,20 +149,23 @@ Verified with the current version (TX on channel 11 against one own AP):
 
 - monitor-only RX of other networks on 2.4 GHz, 5 GHz channels 36-48 and DFS channel 100
   (passive);
-- 300 s mixed unicast stream: 1911 of 1911 frames completed, no kernel messages;
+- 300 s mixed unicast stream: 1859 of 1859 frames completed, no kernel messages;
   management and data frames were all ACKed;
 - RTS is answered with CTS;
 - on 6 GHz (5975 MHz, `FR`) TX completes without ACK (no receiver); no 6 GHz RX was seen
   and no nearby AP announces a 6 GHz BSS;
-- with a `STA` vif the station keeps working and the monitor only sees its frames; the full
-  monitor filter breaks station data RX. An `AP` vif is treated the same way; AP traffic
-  with a client was not tested.
+- with a `STA` or `AP` vif the station and an AP with one client keep working (0% ping loss);
+  the monitor then sees only the frames which that vif transmits. The full monitor filter
+  stops their data RX (`monitor_conc_rx_filter=1`, debugging only), and an AP with a client
+  needs a restart afterwards;
+- an AP started after monitor-only use works.
 
 Limits:
 
 - unicast management, control and data frames are opt-in (module parameters);
-- unicast frames without ACK are retried by the hardware: one injected RTS goes on air
-  about 12-16 times;
+- unicast frames without ACK are retried by the hardware. For control frames sent with
+  WMI TX the driver limits this (`monitor_tx_ctl_retry`, default 1: two transmissions
+  instead of about 16); no working limit was found for the datapath (about 12);
 - about 50 ms per unicast frame (temporary peer per frame);
 - no TX on 5 GHz while the channels are `No IR`; `mac80211` rejects the frame; DFS is
   receive-only;
