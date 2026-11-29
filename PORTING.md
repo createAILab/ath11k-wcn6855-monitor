@@ -80,12 +80,12 @@ If `rxs->encoding` is VHT or HE and `rxs->nss == 0`, set `rxs->nss = 1` (mac8021
 "Rate marked as an HE rate but data is invalid" and drops the frame otherwise). In
 `ath11k_dp_rx_h_rate` both `rx_status->nss = nss;` lines become `nss ? nss : 1`.
 
-### 9. Rate-limit vdev recreate (`mac.c`, `ath11k_mac_monitor_vdev_start`, `core.h`)
+### 9. Rate-limit retunes (`mac.c`, `ath11k_mac_monitor_vdev_start`, `core.h`)
 Back-to-back vdev delete/create from fast channel hopping (airodump default 250 ms, 45
 frequencies) hung the host after ~2 minutes. Field `unsigned long monitor_last_retune` in
-`struct ath11k`; before recreating, `msleep` until 500 ms (`ATH11K_MON_RETUNE_MIN_MS`) have
-passed since the previous retune. This applies **only with `monitor_recreate=1`**. With the
-default settings the driver does not limit the hop rate.
+`struct ath11k`; for `!rxdma1_enable`, before every monitor vdev start `msleep` until 500 ms
+(`ATH11K_MON_RETUNE_MIN_MS`) have passed since the previous one, with or without
+`monitor_recreate`.
 
 ### 10. mac id in RX buffer cookies (`dp_rx.c`)
 The RX buffer cookie stores the rxdma mac id (0 or 1 on WCN6855, which has two rxdma
@@ -111,9 +111,11 @@ Modes 2-4 of `monitor_tx_helper` (started STA, STA up, AP) are experimental.
 
 ### 12. Filter injected frames (`mac.c`, `ath11k_mac_op_tx`)
 For a monitor vif without rxdma1, `ath11k_mac_monitor_tx_allowed` passes only management
-frames of at least a 3-address header with a multicast/broadcast `addr1`. Unicast needs
-`monitor_tx_unicast=1`: a test with unicast frames was followed by a firmware crash
-(`MHI_CB_EE_RDDM`), probably because the helper vdev has no peer for them (not proven).
+frames of at least a 3-address header. A unicast `addr1` additionally needs
+`monitor_tx_unicast=1` (see 15).
+
+`monitor_tx_debug=1` logs the firmware tx status of every injected management frame
+(`wmi_process_mgmt_tx_comp`).
 
 ### 13. Management TX queue (`mac.c`)
 Found after that firmware crash:
@@ -123,12 +125,29 @@ Found after that firmware crash:
 - every queued frame blocked for seconds while the recovery work waited on the same single
   threaded workqueue: on `-EAGAIN` the work stops and purges the queue.
 
-The firmware crash path itself was not re-triggered after these fixes.
+The firmware crash recovery path was not exercised again after these fixes.
 
 ### 14. Station association pins the channel (not fixed in the driver)
 If the interface was associated at any time since the driver was loaded, the monitor keeps
 receiving on that channel. Workaround: reload the driver before entering monitor mode
 (`tools/reload.sh`; `tools/mon.sh` detects `wlan0: associated` in the kernel journal).
+
+### 15. Temporary peer for unicast (`mac.c`, `wmi.c`, `core.c`, `core.h`)
+An early test sent unicast (and data) frames through the helper vdev with no peer: no tx
+status came back and the firmware crashed. `ath10k` creates a temporary peer for
+off-channel tx because its firmware requires one; the same is done here:
+- `ath11k_mac_monitor_tx_peer_set` (called from `ath11k_mac_mgmt_tx_wmi`, under
+  `conf_mutex`) keeps exactly one peer, for the current `addr1`, on the helper vdev. It
+  refuses an address that already has a peer on any vdev, because `ath11k_peer_create`
+  would take it over;
+- after `ath11k_wmi_mgmt_send` the work waits on `monitor_tx_done`, completed by
+  `wmi_process_mgmt_tx_comp` for `monitor_tx_wait_buf_id`. The skb must not be touched
+  after the send. On a 1 s timeout `monitor_tx_stuck` disables unicast until the monitor
+  vdev is started again;
+- the peer is deleted before the receiver changes and in `ath11k_mac_monitor_helper_stop`;
+  the state is cleared in `ath11k_core_pre_reconfigure_recovery`.
+
+The timeout path and recovery with an active temporary peer have not been exercised.
 
 ## Debugging hangs
 Make the kernel panic and store the log in EFI pstore instead of freezing:
@@ -139,8 +158,15 @@ sudo cat /var/lib/systemd/pstore/*/*/dmesg.txt
 ```
 
 ## How it was verified
-Current version, ThinkPad X13 Gen 3, kernel 6.16.8. The loaded build had two extra TX debug
-logs that are not in the published patch (published code: compile-tested only).
+Current version, ThinkPad X13 Gen 3, kernel 6.16.8.
+- With `monitor_tx_unicast=1`, one own AP, channel 11: directed probe requests in bursts of
+  1/10/50 (the AP replied); alternating between the AP and a nonexistent address; channel
+  switch 11 -> 1 -> 11 on the fly; `aireplay-ng --test -a <own AP>` 30/30 in 5 runs.
+- Channel 44 (`NO_IR`): injected frames never reached the driver (mac80211 drops them).
+- 3 minutes of `airodump-ng` hopping over all allowed frequencies at 0.25 s.
+The items below were verified on the previous revision (without 15, retune pause only with
+`monitor_recreate=1`), except broadcast injection on channel 1 and managed mode, which were
+repeated.
 - Passive RX after a fresh driver load: beacons on channels 1, 6, 11, 44, and back to 1.
   No beacons captured in 6 s on 36, 48, 149.
 - `aireplay-ng --test`: `Injection is working!` on 1, 6, 11 and again on 1.
@@ -157,5 +183,6 @@ Earlier version only (vdev recreate on every start; not repeated since):
 ## Known limits
 - Two processes switching channels at once produced `IO_PAGE_FAULT` once (before fixes 3 and 9).
   Keep one channel controller.
-- Only broadcast/multicast management frames can be injected (see 12).
+- Only management frames can be injected; unicast is opt-in (see 12 and 15).
+- Firmware tx status 0 does not prove an ACK.
 - No TX on 5 GHz where the firmware regulatory domain marks the channel `PASSIVE-SCAN`.

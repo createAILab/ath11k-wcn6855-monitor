@@ -1,8 +1,6 @@
-diff --git a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/wireless/ath/ath11k/core.c
-index 22a1011..b2b626f 100644
 --- a/drivers/net/wireless/ath/ath11k/core.c
 +++ b/drivers/net/wireless/ath/ath11k/core.c
-@@ -37,6 +37,38 @@ bool ath11k_ftm_mode;
+@@ -37,6 +37,42 @@
  module_param_named(ftm_mode, ath11k_ftm_mode, bool, 0444);
  MODULE_PARM_DESC(ftm_mode, "Boots up in factory test mode");
  
@@ -36,12 +34,16 @@ index 22a1011..b2b626f 100644
 +
 +bool ath11k_monitor_tx_unicast;
 +module_param_named(monitor_tx_unicast, ath11k_monitor_tx_unicast, bool, 0644);
-+MODULE_PARM_DESC(monitor_tx_unicast, "Experimental: also transmit injected unicast management frames (may crash firmware)");
++MODULE_PARM_DESC(monitor_tx_unicast, "Experimental: also transmit injected unicast management frames");
++
++bool ath11k_monitor_tx_debug;
++module_param_named(monitor_tx_debug, ath11k_monitor_tx_debug, bool, 0644);
++MODULE_PARM_DESC(monitor_tx_debug, "Log the firmware tx status of every injected management frame");
 +
  static const struct ath11k_hw_params ath11k_hw_params[] = {
  	{
  		.hw_rev = ATH11K_HW_IPQ8074,
-@@ -427,7 +459,7 @@ static const struct ath11k_hw_params ath11k_hw_params[] = {
+@@ -427,7 +463,7 @@
  					BIT(NL80211_IFTYPE_P2P_DEVICE) |
  					BIT(NL80211_IFTYPE_P2P_CLIENT) |
  					BIT(NL80211_IFTYPE_P2P_GO),
@@ -50,7 +52,7 @@ index 22a1011..b2b626f 100644
  		.full_monitor_mode = false,
  		.supports_shadow_regs = true,
  		.idle_ps = true,
-@@ -516,7 +548,7 @@ static const struct ath11k_hw_params ath11k_hw_params[] = {
+@@ -516,7 +552,7 @@
  					BIT(NL80211_IFTYPE_P2P_DEVICE) |
  					BIT(NL80211_IFTYPE_P2P_CLIENT) |
  					BIT(NL80211_IFTYPE_P2P_GO),
@@ -59,21 +61,21 @@ index 22a1011..b2b626f 100644
  		.supports_shadow_regs = true,
  		.idle_ps = true,
  		.supports_sta_ps = true,
-@@ -2329,6 +2361,9 @@ void ath11k_core_pre_reconfigure_recovery(struct ath11k_base *ab)
+@@ -2329,6 +2365,11 @@
  		wake_up(&ar->txmgmt_empty_waitq);
  
  		ar->monitor_vdev_id = -1;
 +		ar->monitor_vdev_started_once = false;
 +		ar->monitor_helper_active = false;
 +		ar->monitor_helper_failed = false;
++		ar->monitor_tx_peer_active = false;
++		ar->monitor_tx_stuck = false;
  		clear_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags);
  		clear_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags);
  	}
-diff --git a/drivers/net/wireless/ath/ath11k/core.h b/drivers/net/wireless/ath/ath11k/core.h
-index 5d02109..96d8a7e 100644
 --- a/drivers/net/wireless/ath/ath11k/core.h
 +++ b/drivers/net/wireless/ath/ath11k/core.h
-@@ -58,6 +58,13 @@
+@@ -58,6 +58,14 @@
  
  extern unsigned int ath11k_frame_mode;
  extern bool ath11k_ftm_mode;
@@ -84,10 +86,11 @@ index 5d02109..96d8a7e 100644
 +extern bool ath11k_monitor_tx_chanfreq;
 +extern unsigned int ath11k_monitor_tx_helper;
 +extern bool ath11k_monitor_tx_unicast;
++extern bool ath11k_monitor_tx_debug;
  
  #define ATH11K_SCAN_TIMEOUT_HZ (20 * HZ)
  
-@@ -768,6 +775,17 @@ struct ath11k {
+@@ -768,6 +776,23 @@
  	u32 last_ppdu_id;
  	u32 cached_ppdu_id;
  	int monitor_vdev_id;
@@ -100,16 +103,20 @@ index 5d02109..96d8a7e 100644
 +	bool monitor_helper_started;
 +	bool monitor_helper_failed;
 +	u32 monitor_helper_vdev_id;
++	/* temporary peer on the helper vdev for an injected unicast frame */
++	bool monitor_tx_peer_active;
++	bool monitor_tx_stuck;
++	u8 monitor_tx_peer[ETH_ALEN];
++	int monitor_tx_wait_buf_id;
++	struct completion monitor_tx_done;
 +	/* jiffies of the last monitor vdev recreate (rate limit retunes) */
 +	unsigned long monitor_last_retune;
  	struct completion fw_mode_reset;
  	u8 ftm_msgref;
  #ifdef CONFIG_ATH11K_DEBUGFS
-diff --git a/drivers/net/wireless/ath/ath11k/dp.c b/drivers/net/wireless/ath/ath11k/dp.c
-index bf3928a..63e2cc4 100644
 --- a/drivers/net/wireless/ath/ath11k/dp.c
 +++ b/drivers/net/wireless/ath/ath11k/dp.c
-@@ -843,7 +843,15 @@ int ath11k_dp_service_srng(struct ath11k_base *ab,
+@@ -843,7 +843,15 @@
  		for (j = 0; j < ab->hw_params.num_rxdma_per_pdev; j++) {
  			int id = i * ab->hw_params.num_rxdma_per_pdev + j;
  
@@ -126,11 +133,9 @@ index bf3928a..63e2cc4 100644
  				work_done = ath11k_dp_process_rxdma_err(ab, id, budget);
  				budget -= work_done;
  				tot_work_done += work_done;
-diff --git a/drivers/net/wireless/ath/ath11k/dp_rx.c b/drivers/net/wireless/ath/ath11k/dp_rx.c
-index 065fc40..3ee190a 100644
 --- a/drivers/net/wireless/ath/ath11k/dp_rx.c
 +++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
-@@ -445,8 +445,9 @@ static int ath11k_dp_rxdma_buf_ring_free(struct ath11k *ar,
+@@ -445,8 +445,9 @@
  		/* TODO: Understand where internal driver does this dma_unmap
  		 * of rxdma_buffer.
  		 */
@@ -142,7 +147,7 @@ index 065fc40..3ee190a 100644
  		dev_kfree_skb_any(skb);
  	}
  
-@@ -2353,7 +2354,7 @@ static void ath11k_dp_rx_h_rate(struct ath11k *ar, struct hal_rx_desc *rx_desc,
+@@ -2353,7 +2354,7 @@
  				     rate_mcs);
  			break;
  		}
@@ -151,7 +156,7 @@ index 065fc40..3ee190a 100644
  		if (sgi)
  			rx_status->enc_flags |= RX_ENC_FLAG_SHORT_GI;
  		rx_status->bw = ath11k_mac_bw_to_mac80211_bw(bw);
-@@ -2370,7 +2371,7 @@ static void ath11k_dp_rx_h_rate(struct ath11k *ar, struct hal_rx_desc *rx_desc,
+@@ -2370,7 +2371,7 @@
  			break;
  		}
  		rx_status->encoding = RX_ENC_HE;
@@ -160,7 +165,7 @@ index 065fc40..3ee190a 100644
  		rx_status->he_gi = ath11k_mac_he_gi_to_nl80211_he_gi(sgi);
  		rx_status->bw = ath11k_mac_bw_to_mac80211_bw(bw);
  		break;
-@@ -2659,6 +2660,11 @@ try_again:
+@@ -2659,6 +2660,11 @@
  				   cookie);
  		mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, cookie);
  
@@ -172,7 +177,7 @@ index 065fc40..3ee190a 100644
  		if (unlikely(buf_id == 0))
  			continue;
  
-@@ -2677,9 +2683,10 @@ try_again:
+@@ -2677,9 +2683,10 @@
  		spin_unlock_bh(&rx_ring->idr_lock);
  
  		rxcb = ATH11K_SKB_RXCB(msdu);
@@ -186,7 +191,7 @@ index 065fc40..3ee190a 100644
  
  		num_buffs_reaped[mac_id]++;
  
-@@ -3770,9 +3777,10 @@ ath11k_dp_process_rx_err_buf(struct ath11k *ar, u32 *ring_desc, int buf_id, bool
+@@ -3770,9 +3777,10 @@
  	spin_unlock_bh(&rx_ring->idr_lock);
  
  	rxcb = ATH11K_SKB_RXCB(msdu);
@@ -200,7 +205,7 @@ index 065fc40..3ee190a 100644
  
  	if (drop) {
  		dev_kfree_skb_any(msdu);
-@@ -3893,6 +3901,7 @@ int ath11k_dp_process_rx_err(struct ath11k_base *ab, struct napi_struct *napi,
+@@ -3893,6 +3901,7 @@
  
  			mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID,
  					   msdu_cookies[i]);
@@ -208,7 +213,7 @@ index 065fc40..3ee190a 100644
  
  			ar = ab->pdevs[mac_id].ar;
  
-@@ -4167,6 +4176,7 @@ int ath11k_dp_rx_process_wbm_err(struct ath11k_base *ab,
+@@ -4167,6 +4176,7 @@
  
  		buf_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, err_info.cookie);
  		mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, err_info.cookie);
@@ -216,7 +221,7 @@ index 065fc40..3ee190a 100644
  
  		ar = ab->pdevs[mac_id].ar;
  		rx_ring = &ar->dp.rx_refill_buf_ring;
-@@ -4184,9 +4194,10 @@ int ath11k_dp_rx_process_wbm_err(struct ath11k_base *ab,
+@@ -4184,9 +4194,10 @@
  		spin_unlock_bh(&rx_ring->idr_lock);
  
  		rxcb = ATH11K_SKB_RXCB(msdu);
@@ -230,7 +235,7 @@ index 065fc40..3ee190a 100644
  
  		num_buffs_reaped[mac_id]++;
  		total_num_buffs_reaped++;
-@@ -4310,9 +4321,14 @@ int ath11k_dp_process_rxdma_err(struct ath11k_base *ab, int mac_id, int budget)
+@@ -4310,9 +4321,14 @@
  			spin_unlock_bh(&rx_ring->idr_lock);
  
  			rxcb = ATH11K_SKB_RXCB(skb);
@@ -248,7 +253,7 @@ index 065fc40..3ee190a 100644
  			dev_kfree_skb_any(skb);
  
  			num_buf_freed++;
-@@ -5040,11 +5056,26 @@ static void ath11k_update_radiotap(struct ath11k *ar,
+@@ -5040,11 +5056,26 @@
  	u8 *ptr = NULL;
  
  	rxs->flag |= RX_FLAG_MACTIME_START;
@@ -276,11 +281,9 @@ index 065fc40..3ee190a 100644
  	if (ppduinfo->he_mu_flags) {
  		rxs->flag |= RX_FLAG_RADIOTAP_HE_MU;
  		rxs->encoding = RX_ENC_HE;
-diff --git a/drivers/net/wireless/ath/ath11k/dp_tx.c b/drivers/net/wireless/ath/ath11k/dp_tx.c
-index 8522c67..6ba3dfc 100644
 --- a/drivers/net/wireless/ath/ath11k/dp_tx.c
 +++ b/drivers/net/wireless/ath/ath11k/dp_tx.c
-@@ -1234,6 +1234,24 @@ int ath11k_dp_tx_htt_monitor_mode_ring_config(struct ath11k *ar, bool reset)
+@@ -1234,6 +1234,24 @@
  							       1024,
  							       &tlv_filter);
  		}
@@ -305,15 +308,14 @@ index 8522c67..6ba3dfc 100644
  	}
  
  	if (ret)
-diff --git a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/wireless/ath/ath11k/mac.c
-index 5f6cc76..686d6e9 100644
 --- a/drivers/net/wireless/ath/ath11k/mac.c
 +++ b/drivers/net/wireless/ath/ath11k/mac.c
-@@ -919,6 +919,249 @@ ath11k_mac_get_any_chandef_iter(struct ieee80211_hw *hw,
+@@ -919,6 +919,320 @@
  	*def = &conf->def;
  }
  
 +#define ATH11K_MON_RETUNE_MIN_MS 500
++#define ATH11K_MON_TX_TIMEOUT_HZ (1 * HZ)
 +
 +static void ath11k_mac_monitor_peer_create(struct ath11k *ar, int vdev_id)
 +{
@@ -372,6 +374,74 @@ index 5f6cc76..686d6e9 100644
 +		addr[0] |= 0x02;
 +}
 +
++static void ath11k_mac_monitor_tx_peer_delete(struct ath11k *ar)
++{
++	int ret;
++
++	lockdep_assert_held(&ar->conf_mutex);
++
++	if (!ar->monitor_tx_peer_active)
++		return;
++
++	ar->monitor_tx_peer_active = false;
++	ret = ath11k_peer_delete(ar, ar->monitor_helper_vdev_id,
++				 ar->monitor_tx_peer);
++	if (ret) {
++		ar->monitor_tx_stuck = true;
++		ath11k_warn(ar->ab, "failed to delete monitor tx peer %pM: %d\n",
++			    ar->monitor_tx_peer, ret);
++	}
++}
++
++/* Give the firmware a peer for the receiver of a unicast frame, as ath10k
++ * does for off-channel tx. A test without it got no tx status and was
++ * followed by a firmware crash. Only one such peer exists at a time.
++ */
++static int ath11k_mac_monitor_tx_peer_set(struct ath11k *ar,
++					  struct ath11k_vif *arvif,
++					  const u8 *addr)
++{
++	struct peer_create_params param = {};
++	bool exists;
++	int ret;
++
++	lockdep_assert_held(&ar->conf_mutex);
++
++	if (!ar->monitor_helper_active)
++		return -EPERM;
++
++	if (ar->monitor_tx_stuck)
++		return -EIO;
++
++	if (ar->monitor_tx_peer_active &&
++	    ether_addr_equal(ar->monitor_tx_peer, addr))
++		return 0;
++
++	ath11k_mac_monitor_tx_peer_delete(ar);
++	if (ar->monitor_tx_stuck)
++		return -EIO;
++
++	/* never take over a peer that another interface owns */
++	spin_lock_bh(&ar->ab->base_lock);
++	exists = !!ath11k_peer_find_by_addr(ar->ab, addr);
++	spin_unlock_bh(&ar->ab->base_lock);
++	if (exists)
++		return -EBUSY;
++
++	ether_addr_copy(ar->monitor_tx_peer, addr);
++	param.vdev_id = ar->monitor_helper_vdev_id;
++	param.peer_addr = ar->monitor_tx_peer;
++	param.peer_type = WMI_PEER_TYPE_DEFAULT;
++
++	ret = ath11k_peer_create(ar, arvif, NULL, &param);
++	if (ret)
++		return ret;
++
++	ar->monitor_tx_peer_active = true;
++
++	return 0;
++}
++
 +static void ath11k_mac_monitor_helper_stop(struct ath11k *ar)
 +{
 +	struct ath11k_base *ab = ar->ab;
@@ -398,6 +468,8 @@ index 5f6cc76..686d6e9 100644
 +		ath11k_wmi_vdev_down(ar, vdev_id);
 +		ar->monitor_helper_started = false;
 +	}
++
++	ath11k_mac_monitor_tx_peer_delete(ar);
 +
 +	spin_lock_bh(&ab->base_lock);
 +	peer = ath11k_peer_find(ab, vdev_id, addr);
@@ -559,7 +631,7 @@ index 5f6cc76..686d6e9 100644
  static int ath11k_mac_monitor_vdev_start(struct ath11k *ar, int vdev_id,
  					 struct cfg80211_chan_def *chandef)
  {
-@@ -948,6 +1191,90 @@ static int ath11k_mac_monitor_vdev_start(struct ath11k *ar, int vdev_id,
+@@ -948,6 +1262,91 @@
  
  	arg.channel.passive = !!(chandef->chan->flags & IEEE80211_CHAN_NO_IR);
  
@@ -578,23 +650,24 @@ index 5f6cc76..686d6e9 100644
 +	/* Optional (monitor_recreate, off by default): delete and recreate
 +	 * the vdev so that every start is a "first" start.
 +	 */
-+	if (ar->monitor_vdev_started_once && ath11k_monitor_recreate) {
-+		struct ath11k_pdev *pdev = ar->pdev;
++	/* Rapid back-to-back retunes (channel hopping tools) eventually
++	 * wedged the firmware and the host. Give the firmware time to settle.
++	 * monitor_last_retune == 0 means "never"; jiffies starts negative
++	 * after boot, so don't compare against 0.
++	 */
++	if (!ar->ab->hw_params.rxdma1_enable) {
 +		unsigned long next = ar->monitor_last_retune +
 +				     msecs_to_jiffies(ATH11K_MON_RETUNE_MIN_MS);
 +
-+		/* Rapid back-to-back vdev delete/create (channel hopping
-+		 * tools) eventually wedged the firmware and the host.
-+		 * Give the firmware time to settle between retunes.
-+		 */
-+		/* monitor_last_retune == 0 means "never"; jiffies starts
-+		 * negative after boot, so don't compare against 0.
-+		 */
 +		if (ar->monitor_last_retune && time_before(jiffies, next))
 +			msleep(min_t(unsigned int,
 +				     jiffies_to_msecs(next - jiffies),
 +				     ATH11K_MON_RETUNE_MIN_MS));
 +		ar->monitor_last_retune = jiffies ? : 1;
++	}
++
++	if (ar->monitor_vdev_started_once && ath11k_monitor_recreate) {
++		struct ath11k_pdev *pdev = ar->pdev;
 +		struct vdev_create_params cparam = {};
 +		u16 nss;
 +
@@ -650,7 +723,7 @@ index 5f6cc76..686d6e9 100644
  	reinit_completion(&ar->vdev_setup_done);
  	reinit_completion(&ar->vdev_delete_done);
  
-@@ -955,6 +1282,7 @@ static int ath11k_mac_monitor_vdev_start(struct ath11k *ar, int vdev_id,
+@@ -955,6 +1354,7 @@
  	if (ret) {
  		ath11k_warn(ar->ab, "failed to request monitor vdev %i start: %d\n",
  			    vdev_id, ret);
@@ -658,7 +731,7 @@ index 5f6cc76..686d6e9 100644
  		return ret;
  	}
  
-@@ -962,6 +1290,7 @@ static int ath11k_mac_monitor_vdev_start(struct ath11k *ar, int vdev_id,
+@@ -962,6 +1362,7 @@
  	if (ret) {
  		ath11k_warn(ar->ab, "failed to synchronize setup for monitor vdev %i start: %d\n",
  			    vdev_id, ret);
@@ -666,7 +739,7 @@ index 5f6cc76..686d6e9 100644
  		return ret;
  	}
  
-@@ -972,8 +1301,12 @@ static int ath11k_mac_monitor_vdev_start(struct ath11k *ar, int vdev_id,
+@@ -972,8 +1373,13 @@
  		goto vdev_stop;
  	}
  
@@ -676,12 +749,13 @@ index 5f6cc76..686d6e9 100644
 +	ar->monitor_freq = channel->center_freq;
 +	ar->monitor_chandef = *chandef;
 +	ar->monitor_helper_failed = false;
++	ar->monitor_tx_stuck = false;
 +	ath11k_dbg(ar->ab, ATH11K_DBG_MAC, "monitor vdev %i started on %u MHz\n",
 +		   vdev_id, channel->center_freq);
  
  	return 0;
  
-@@ -994,6 +1327,8 @@ vdev_stop:
+@@ -994,6 +1400,8 @@
  		return ret;
  	}
  
@@ -690,7 +764,7 @@ index 5f6cc76..686d6e9 100644
  	return -EIO;
  }
  
-@@ -1003,6 +1338,8 @@ static int ath11k_mac_monitor_vdev_stop(struct ath11k *ar)
+@@ -1003,6 +1411,8 @@
  
  	lockdep_assert_held(&ar->conf_mutex);
  
@@ -699,7 +773,7 @@ index 5f6cc76..686d6e9 100644
  	reinit_completion(&ar->vdev_setup_done);
  
  	ret = ath11k_wmi_vdev_stop(ar, ar->monitor_vdev_id);
-@@ -1026,6 +1363,8 @@ static int ath11k_mac_monitor_vdev_stop(struct ath11k *ar)
+@@ -1026,6 +1436,8 @@
  		return ret;
  	}
  
@@ -708,7 +782,7 @@ index 5f6cc76..686d6e9 100644
  	ath11k_dbg(ar->ab, ATH11K_DBG_MAC, "monitor vdev %i stopped\n",
  		   ar->monitor_vdev_id);
  
-@@ -1073,6 +1412,7 @@ static int ath11k_mac_monitor_vdev_create(struct ath11k *ar)
+@@ -1073,6 +1485,7 @@
  		ath11k_warn(ar->ab, "failed to request monitor vdev %i creation: %d\n",
  			    ar->monitor_vdev_id, ret);
  		ar->monitor_vdev_id = -1;
@@ -716,7 +790,7 @@ index 5f6cc76..686d6e9 100644
  		return ret;
  	}
  
-@@ -1105,6 +1445,7 @@ static int ath11k_mac_monitor_vdev_create(struct ath11k *ar)
+@@ -1105,6 +1518,7 @@
  err_vdev_del:
  	ath11k_wmi_vdev_delete(ar, ar->monitor_vdev_id);
  	ar->monitor_vdev_id = -1;
@@ -724,7 +798,7 @@ index 5f6cc76..686d6e9 100644
  	return ret;
  }
  
-@@ -1139,6 +1480,7 @@ static int ath11k_mac_monitor_vdev_delete(struct ath11k *ar)
+@@ -1139,6 +1553,7 @@
  		ar->ab->free_vdev_map |= 1LL << (ar->monitor_vdev_id);
  		ar->num_created_vdevs--;
  		ar->monitor_vdev_id = -1;
@@ -732,17 +806,56 @@ index 5f6cc76..686d6e9 100644
  		clear_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags);
  	}
  
-@@ -6080,7 +6422,8 @@ static int ath11k_mac_mgmt_tx_wmi(struct ath11k *ar, struct ath11k_vif *arvif,
+@@ -6040,6 +6455,8 @@
+ 	enum hal_encrypt_type enctype;
+ 	unsigned int mic_len;
+ 	dma_addr_t paddr;
++	bool monitor_unicast;
++	u32 vdev_id;
+ 	int buf_id;
+ 	int ret;
+ 
+@@ -6080,12 +6497,38 @@
  
  	ATH11K_SKB_CB(skb)->paddr = paddr;
  
 -	ret = ath11k_wmi_mgmt_send(ar, arvif->vdev_id, buf_id, skb);
-+	ret = ath11k_wmi_mgmt_send(ar, ath11k_mac_mgmt_tx_vdev(ar, arvif),
-+				   buf_id, skb);
++	vdev_id = ath11k_mac_mgmt_tx_vdev(ar, arvif);
++
++	monitor_unicast = !ab->hw_params.rxdma1_enable &&
++			  arvif->vdev_type == WMI_VDEV_TYPE_MONITOR &&
++			  !is_multicast_ether_addr(hdr->addr1);
++	if (monitor_unicast) {
++		ret = ath11k_mac_monitor_tx_peer_set(ar, arvif, hdr->addr1);
++		if (ret)
++			goto err_unmap_buf;
++		reinit_completion(&ar->monitor_tx_done);
++		WRITE_ONCE(ar->monitor_tx_wait_buf_id, buf_id);
++	}
++
++	ret = ath11k_wmi_mgmt_send(ar, vdev_id, buf_id, skb);
  	if (ret) {
  		ath11k_warn(ar->ab, "failed to send mgmt frame: %d\n", ret);
++		WRITE_ONCE(ar->monitor_tx_wait_buf_id, -1);
  		goto err_unmap_buf;
-@@ -6113,24 +6456,36 @@ static void ath11k_mgmt_over_wmi_tx_work(struct work_struct *work)
+ 	}
+ 
++	/* The skb now belongs to the tx completion: don't touch it again.
++	 * Wait for the status so that the peer outlives its frame.
++	 */
++	if (monitor_unicast) {
++		if (!wait_for_completion_timeout(&ar->monitor_tx_done,
++						 ATH11K_MON_TX_TIMEOUT_HZ)) {
++			ar->monitor_tx_stuck = true;
++			ath11k_warn(ab, "monitor: no tx status for a unicast frame, unicast injection is off until monitor restarts\n");
++		}
++		WRITE_ONCE(ar->monitor_tx_wait_buf_id, -1);
++	}
++
+ 	return 0;
+ 
+ err_unmap_buf:
+@@ -6113,24 +6556,36 @@
  	struct ath11k_skb_cb *skb_cb;
  	struct ath11k_vif *arvif;
  	struct sk_buff *skb;
@@ -781,7 +894,7 @@ index 5f6cc76..686d6e9 100644
  			} else {
  				ath11k_dbg(ar->ab, ATH11K_DBG_MAC,
  					   "tx mgmt frame, vdev_id %d\n",
-@@ -6145,6 +6500,13 @@ static void ath11k_mgmt_over_wmi_tx_work(struct work_struct *work)
+@@ -6145,6 +6600,13 @@
  		}
  		mutex_unlock(&ar->conf_mutex);
  	}
@@ -795,15 +908,15 @@ index 5f6cc76..686d6e9 100644
  }
  
  static int ath11k_mac_mgmt_tx(struct ath11k *ar, struct sk_buff *skb,
-@@ -6179,6 +6541,36 @@ static int ath11k_mac_mgmt_tx(struct ath11k *ar, struct sk_buff *skb,
+@@ -6179,6 +6641,36 @@
  	return 0;
  }
  
 +/* What may be injected in monitor mode on chips without rxdma1. Only
 + * management frames have a working transmit path (WMI, through the helper
 + * vdev). Data and control frames would reach the data path on the monitor
-+ * vdev, which is untested. Unicast management frames sent through a helper
-+ * vdev without a peer were followed by a WCN6855 firmware crash.
++ * vdev, which does not work. Unicast management frames are opt-in: the
++ * firmware once crashed during a test that sent them without a peer.
 + */
 +static bool ath11k_mac_monitor_tx_allowed(struct ath11k *ar,
 +					  struct sk_buff *skb)
@@ -832,7 +945,7 @@ index 5f6cc76..686d6e9 100644
  static void ath11k_mac_op_tx(struct ieee80211_hw *hw,
  			     struct ieee80211_tx_control *control,
  			     struct sk_buff *skb)
-@@ -6198,6 +6590,12 @@ static void ath11k_mac_op_tx(struct ieee80211_hw *hw,
+@@ -6198,6 +6690,12 @@
  	memset(skb_cb, 0, sizeof(*skb_cb));
  	skb_cb->vif = vif;
  
@@ -845,7 +958,7 @@ index 5f6cc76..686d6e9 100644
  	if (key) {
  		skb_cb->cipher = key->cipher;
  		skb_cb->flags |= ATH11K_SKB_CIPHER_SET;
-@@ -7021,6 +7419,34 @@ static int ath11k_mac_vif_unref(int buf_id, void *skb, void *ctx)
+@@ -7021,6 +7519,34 @@
  	return 0;
  }
  
@@ -880,7 +993,7 @@ index 5f6cc76..686d6e9 100644
  static void ath11k_mac_op_remove_interface(struct ieee80211_hw *hw,
  					   struct ieee80211_vif *vif)
  {
-@@ -7038,6 +7464,8 @@ static void ath11k_mac_op_remove_interface(struct ieee80211_hw *hw,
+@@ -7038,6 +7564,8 @@
  	ath11k_dbg(ab, ATH11K_DBG_MAC, "remove interface (vdev %d)\n",
  		   arvif->vdev_id);
  
@@ -889,7 +1002,7 @@ index 5f6cc76..686d6e9 100644
  	ret = ath11k_spectral_vif_stop(arvif);
  	if (ret)
  		ath11k_warn(ab, "failed to stop spectral for vdev %i: %d\n",
-@@ -7063,6 +7491,7 @@ static void ath11k_mac_op_remove_interface(struct ieee80211_hw *hw,
+@@ -7063,6 +7591,7 @@
  	if (arvif->vdev_type == WMI_VDEV_TYPE_MONITOR) {
  		clear_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags);
  		ar->monitor_vdev_id = -1;
@@ -897,7 +1010,7 @@ index 5f6cc76..686d6e9 100644
  	} else if (test_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags) &&
  		   !test_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags)) {
  		ret = ath11k_mac_monitor_vdev_delete(ar);
-@@ -8101,6 +8530,17 @@ ath11k_mac_op_assign_vif_chanctx(struct ieee80211_hw *hw,
+@@ -8101,6 +8630,17 @@
  	}
  
  	if (arvif->vdev_type == WMI_VDEV_TYPE_MONITOR) {
@@ -915,7 +1028,7 @@ index 5f6cc76..686d6e9 100644
  		ret = ath11k_mac_monitor_start(ar);
  		if (ret) {
  			ath11k_warn(ar->ab, "failed to start monitor during vif channel context assignment: %d",
-@@ -8153,7 +8593,6 @@ ath11k_mac_op_unassign_vif_chanctx(struct ieee80211_hw *hw,
+@@ -8153,7 +8693,6 @@
  	struct ath11k *ar = hw->priv;
  	struct ath11k_base *ab = ar->ab;
  	struct ath11k_vif *arvif = ath11k_vif_to_arvif(vif);
@@ -923,7 +1036,7 @@ index 5f6cc76..686d6e9 100644
  	int ret;
  
  	mutex_lock(&ar->conf_mutex);
-@@ -8162,15 +8601,6 @@ ath11k_mac_op_unassign_vif_chanctx(struct ieee80211_hw *hw,
+@@ -8162,15 +8701,6 @@
  		   "chanctx unassign ptr %p vdev_id %i\n",
  		   ctx, arvif->vdev_id);
  
@@ -939,21 +1052,23 @@ index 5f6cc76..686d6e9 100644
  	if (arvif->vdev_type == WMI_VDEV_TYPE_MONITOR) {
  		ret = ath11k_mac_monitor_stop(ar);
  		if (ret) {
-@@ -10627,6 +11057,9 @@ int ath11k_mac_allocate(struct ath11k_base *ab)
+@@ -10627,6 +11157,13 @@
  		clear_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags);
  
  		ar->monitor_vdev_id = -1;
 +		ar->monitor_vdev_started_once = false;
 +		ar->monitor_helper_active = false;
 +		ar->monitor_helper_failed = false;
++		ar->monitor_tx_peer_active = false;
++		ar->monitor_tx_stuck = false;
++		ar->monitor_tx_wait_buf_id = -1;
++		init_completion(&ar->monitor_tx_done);
  		clear_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags);
  		ar->vdev_id_11d_scan = ATH11K_11D_INVALID_VDEV_ID;
  		init_completion(&ar->completed_11d_scan);
-diff --git a/drivers/net/wireless/ath/ath11k/wmi.c b/drivers/net/wireless/ath/ath11k/wmi.c
-index 56af2e9..1bbbb65 100644
 --- a/drivers/net/wireless/ath/ath11k/wmi.c
 +++ b/drivers/net/wireless/ath/ath11k/wmi.c
-@@ -637,8 +637,9 @@ struct sk_buff *ath11k_wmi_alloc_skb(struct ath11k_wmi_base *wmi_ab, u32 len)
+@@ -637,8 +637,9 @@
  }
  
  static u32 ath11k_wmi_mgmt_get_freq(struct ath11k *ar,
@@ -964,7 +1079,7 @@ index 56af2e9..1bbbb65 100644
  	struct ath11k_base *ab = ar->ab;
  	u32 freq = 0;
  
-@@ -647,6 +648,13 @@ static u32 ath11k_wmi_mgmt_get_freq(struct ath11k *ar,
+@@ -647,6 +648,13 @@
  	    (info->flags & IEEE80211_TX_CTL_TX_OFFCHAN))
  		freq = ar->scan.roc_freq;
  
@@ -978,7 +1093,7 @@ index 56af2e9..1bbbb65 100644
  	return freq;
  }
  
-@@ -654,7 +662,6 @@ int ath11k_wmi_mgmt_send(struct ath11k *ar, u32 vdev_id, u32 buf_id,
+@@ -654,7 +662,6 @@
  			 struct sk_buff *frame)
  {
  	struct ath11k_pdev_wmi *wmi = ar->wmi;
@@ -986,7 +1101,7 @@ index 56af2e9..1bbbb65 100644
  	struct wmi_mgmt_send_cmd *cmd;
  	struct wmi_tlv *frame_tlv;
  	struct sk_buff *skb;
-@@ -675,7 +682,7 @@ int ath11k_wmi_mgmt_send(struct ath11k *ar, u32 vdev_id, u32 buf_id,
+@@ -675,7 +682,7 @@
  			  FIELD_PREP(WMI_TLV_LEN, sizeof(*cmd) - TLV_HDR_SIZE);
  	cmd->vdev_id = vdev_id;
  	cmd->desc_id = buf_id;
@@ -995,3 +1110,26 @@ index 56af2e9..1bbbb65 100644
  	cmd->paddr_lo = lower_32_bits(ATH11K_SKB_CB(frame)->paddr);
  	cmd->paddr_hi = upper_32_bits(ATH11K_SKB_CB(frame)->paddr);
  	cmd->frame_len = frame->len;
+@@ -5957,6 +5964,9 @@
+ 	idr_remove(&ar->txmgmt_idr, tx_compl_param->desc_id);
+ 	spin_unlock_bh(&ar->txmgmt_idr_lock);
+ 
++	if (READ_ONCE(ar->monitor_tx_wait_buf_id) == tx_compl_param->desc_id)
++		complete(&ar->monitor_tx_done);
++
+ 	skb_cb = ATH11K_SKB_CB(msdu);
+ 	dma_unmap_single(ar->ab->dev, skb_cb->paddr, msdu->len, DMA_TO_DEVICE);
+ 
+@@ -5969,6 +5979,12 @@
+ 			info->status.ack_signal = tx_compl_param->ack_rssi;
+ 	}
+ 
++	if (ath11k_monitor_tx_debug && skb_cb->vif &&
++	    skb_cb->vif->type == NL80211_IFTYPE_MONITOR)
++		ath11k_info(ar->ab, "monitor mgmt tx compl: desc %u status %u ack_rssi %u\n",
++			    tx_compl_param->desc_id, tx_compl_param->status,
++			    tx_compl_param->ack_rssi);
++
+ 	ieee80211_tx_status_irqsafe(ar->hw, msdu);
+ 
+ 	num_mgmt = atomic_dec_if_positive(&ar->num_pending_mgmt_tx);
