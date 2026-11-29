@@ -11,12 +11,6 @@ if [ "$1" = "stop" ]; then
   nmcli dev set wlan0 managed yes; sync; echo "Wi-Fi в обычном режиме"; exit 0
 fi
 CH=${1:?Укажи канал, например: sudo ./mon.sh 11}
-# После подключения к сети прошивка остаётся на её канале, и monitor не переключается.
-# Помогает перезагрузка драйвера. Подключения ищем в журнале после последней загрузки драйвера.
-if journalctl -k -b --no-pager | awk '/ath11k_pci .*: wcn6855 hw/{a=0} /wlan0: associated/{a=1} END{exit !a}'; then
-  echo "wlan0 подключался к сети: перезагружаю драйвер (около 15 секунд)..."
-  "$(dirname "$(readlink -f "$0")")/reload.sh" || { echo "ОШИБКА: драйвер не перезагружен, monitor не включаю"; exit 1; }
-fi
 # NetworkManager не должен трогать карту (иначе он меняет MAC, ищет сети и роняет интерфейс)
 for i in 1 2 3; do
   nmcli dev set wlan0 managed no 2>/dev/null
@@ -24,7 +18,24 @@ for i in 1 2 3; do
   [ "$(nmcli -g GENERAL.NM-MANAGED dev show wlan0 2>/dev/null)" = "нет" ] || \
   [ "$(LC_ALL=C nmcli -g GENERAL.NM-MANAGED dev show wlan0 2>/dev/null)" = "no" ] && break
 done
+# mac80211 (ядро 6.16) отдаёт кадры monitor-интерфейсу только на частоте из
+# chanreq его netdev. После подключения к сети или режима AP у wlan0 остаётся
+# прежний канал, и на других частотах приём пуст. У нового netdev его нет.
 if [ "$(iw dev wlan0 info | awk '/type/{print $2}')" != monitor ]; then
+  PHY=phy$(cat /sys/class/net/wlan0/phy80211/index) || { echo "ОШИБКА: нет wlan0"; exit 1; }
+  ip link set wlan0 down
+  iw dev wlan0 del || { echo "ОШИБКА: не удалось удалить wlan0"; exit 1; }
+  # новый netdev создаём как managed: интерфейс, созданный сразу в monitor,
+  # NetworkManager не регистрирует, и после stop Wi-Fi не подключается
+  iw phy "$PHY" interface add wlan0 type managed || { echo "ОШИБКА: не удалось создать wlan0"; exit 1; }
+  # сразу после создания NetworkManager ещё держит объект старого netdev, а
+  # новый берёт под управление позже: ждём и проверяем состояние дважды
+  sleep 2
+  for i in 1 2 3 4 5 6 7 8; do
+    nmcli dev set wlan0 managed no >/dev/null 2>&1
+    sleep 1
+    case "$(nmcli -g GENERAL.STATE dev show wlan0 2>/dev/null)" in 10\ *) break;; esac
+  done
   ip link set wlan0 down
   iw dev wlan0 set type monitor || { echo "ОШИБКА: не удалось включить monitor"; exit 1; }
 fi

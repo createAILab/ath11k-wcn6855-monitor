@@ -107,7 +107,9 @@ status 0, and access points replied, only with both of:
 - `cmd->chanfreq` = monitor frequency (`ath11k_wmi_mgmt_get_freq` now takes the skb;
   `monitor_tx_chanfreq=Y`).
 
-Modes 2-4 of `monitor_tx_helper` (started STA, STA up, AP) are experimental.
+`monitor_tx_helper` 2 and 3 return `-EOPNOTSUPP`; mode 4 (AP) is untested. A
+`WMI_PEER_CREATE` for the own address of a `WMI_VDEV_TYPE_STA` vdev crashed the WCN6855
+firmware, so the STA helper vdev is only created and gets no self peer.
 
 ### 12. Filter injected frames (`mac.c`, `ath11k_mac_op_tx`)
 For a monitor vif without rxdma1, `ath11k_mac_monitor_tx_allowed` passes only management
@@ -127,10 +129,14 @@ Found after that firmware crash:
 
 The firmware crash recovery path was not exercised again after these fixes.
 
-### 14. Station association pins the channel (not fixed in the driver)
-If the interface was associated at any time since the driver was loaded, the monitor keeps
-receiving on that channel. Workaround: reload the driver before entering monitor mode
-(`tools/reload.sh`; `tools/mon.sh` detects `wlan0: associated` in the kernel journal).
+### 14. Old channel after AP or station use (`mac80211`, fixed in `tools/mon.sh`)
+Earlier thought to be the firmware staying on the channel. `ath11k` hands the frames of the
+new channel to `ieee80211_rx_napi` with the right band and frequency, but
+`ieee80211_rx_monitor` skips a monitor netdev whose `bss_conf.chanreq.oper` has another
+frequency. With a virtual monitor `iw set freq` does not update it, and 6.16 does not clear
+it on an interface type change. A new netdev (`iw dev wlan0 del`, `iw phy ... interface add`)
+fixes it without a driver reload. Create it as `managed` and wait before
+`nmcli dev set wlan0 managed no`, or NetworkManager does not track it or takes it over.
 
 ### 15. Temporary peer for unicast (`mac.c`, `wmi.c`, `core.c`, `core.h`)
 An early test sent unicast (and data) frames through the helper vdev with no peer: no tx
@@ -148,6 +154,27 @@ off-channel tx because its firmware requires one; the same is done here:
   the state is cleared in `ath11k_core_pre_reconfigure_recovery`.
 
 The timeout path and recovery with an active temporary peer have not been exercised.
+
+### 16. RX filter with other vdevs (`dp_tx.c`, `mac.c`)
+Without `rxdma1` the monitor filter goes to the `HAL_RXDMA_BUF` rings, which also carry the
+data RX of the other vdevs: with it, ping through a connected station lost 100%.
+`ath11k_dp_tx_htt_monitor_rx_buf_ring_config` sets it only without a STA or AP vif
+(`ath11k_mac_monitor_wants_full_rx`; the P2P device does not count). Adding or removing such
+a vif switches the filter of a started monitor. AP traffic with a client was not tested.
+`ath11k_mac_get_arvif` does not warn for the monitor helper and internal monitor vdevs.
+
+### 17. Unicast data and control through the datapath (`mac.c`, `dp_tx.c`, `wmi.c`)
+`ath11k_mac_monitor_tx_dp`, per frame on the STA helper vdev: peer create for `addr1`, vdev
+start, peer assoc (wait for the confirmation), vdev up, authorize, WMI barrier, settle,
+`ath11k_dp_tx_monitor` (raw encap), wait for the completion, vdev down, stop, peer delete.
+
+`vdev_up` and `WMI_PEER_AUTHORIZE` have no response event and the TCL ring is served
+independently of WMI. Without synchronisation 10-23% of data frames completed with HTT
+status DROP. Measured: waiting for the response of a following WMI command
+(`ath11k_wmi_send_pdev_temperature_cmd`) alone left about 5%; the barrier plus
+500 us still dropped one of 300; the barrier plus 2000 us or more, and a plain 3000 us
+sleep, dropped none of 300. The driver uses the barrier plus `ATH11K_MON_TX_SETTLE_US`
+(3000): 860 of 860 and 637 of 637 data frames ACKed.
 
 ## Debugging hangs
 Make the kernel panic and store the log in EFI pstore instead of freezing:

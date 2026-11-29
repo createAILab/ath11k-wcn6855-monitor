@@ -1,7 +1,7 @@
 # Monitor mode для Qualcomm WCN6855 / QCNFA765 (ath11k) в Linux
 
 **Patch for the Linux `ath11k` driver: monitor mode on Qualcomm WCN6855 (QCNFA765) cards, plus
-injection of management frames on 2.4 GHz (unicast is opt-in).** English summary below.
+monitor injection (unicast, control and data frames are opt-in).** English summary below.
 
 В обычном ядре Linux monitor mode для этого чипа выключен (`supports_monitor = false`).
 Если просто включить флаг, режим появляется, но работает плохо: компьютер виснет, канал не
@@ -15,58 +15,56 @@ injection of management frames on 2.4 GHz (unicast is opt-in).** English summary
 
 ## Что проверено на текущей версии
 
-`aireplay-ng` с адресными кадрами, смена получателя и широковещательная отправка на канале 1
-проверены на опубликованном коде. Перебор частот и обычный Wi-Fi проверялись на сборке,
-которая отличалась от него только комментариями и описанием параметра. Приём на 44 канале и цикл
-`airmon-ng` проверялись на предыдущей ревизии (без временного peer) и не повторялись.
+Проверки отправки на 2,4 ГГц выполнены на канале 11 против одной своей точки доступа.
+Отправка кадров делалась утилитой `tools/tx_probe.rs`.
 
 | Возможность | Результат |
 |---|---|
-| Приём в monitor, 2,4 ГГц, каналы 1, 6, 11 | ✅ |
-| Приём, 5 ГГц, канал 44 | ✅ |
-| Приём, каналы 36, 48, 149 | ❓ за 6 секунд beacon не поймано, причина не выяснена |
-| Смена канала | ✅, если после загрузки драйвера не было подключения к сети (см. ниже) |
-| `aireplay-ng --test`, каналы 1, 6, 11 | ✅ `Injection is working!`, точки отвечают |
-| Unicast management-кадры (`monitor_tx_unicast=1`), канал 11, одна своя точка | ✅ `aireplay-ng --test -a`: 30/30 в 5 прогонах, серии 1/10/50 кадров, точка отвечает |
-| Смена получателя и смена канала на ходу при включённом unicast | ✅ |
-| Переключение по всем разрешённым частотам, 3 минуты, шаг 0,25 с | ✅ без ошибок ядра (приём на каждой частоте не проверялся) |
-| `airmon-ng start`, `airodump-ng`, `aireplay-ng --test`, `airmon-ng stop`, канал 1 | ✅ |
-| Обычный Wi-Fi после monitor и `airmon-ng` | ✅ подключение и ping |
-| Отправка на 5 ГГц (канал 44) | ❌ см. ограничения |
-| Unicast-кадры при `monitor_tx_unicast=0` (по умолчанию) | отбрасываются драйвером |
-| Отправка кадров данных и управляющих (control) | ❌ отбрасываются драйвером |
+| Приём в monitor без `STA`/`AP`, 2,4 ГГц | ✅ чужие management, control и data кадры |
+| Приём, 5 ГГц, каналы 36-48 | ✅ кадры на всех четырёх (beacon пойманы на 44) |
+| Приём, DFS-канал 100 (только пассивный) | ✅ |
+| Смена канала и диапазона, в том числе после AP или подключения к сети | ✅ с `tools/mon.sh` (см. ниже) |
+| Смешанный поток MGMT + RTS + DATA, 300 с | ✅ 1911 из 1911 со статусом отправки, `dmesg` без сообщений |
+| Unicast management (`monitor_tx_unicast=1`) | ✅ 637/637 подтверждены ACK |
+| DATA через datapath (`monitor_tx_data=1`) | ✅ 860/860 и 637/637 подтверждены ACK |
+| Control, RTS (`monitor_tx_ctl=1` или `2`) | ✅ точка отвечает CTS; см. «повторы» |
+| Отправка на 5 ГГц | ❌ `No IR`, отклоняет `mac80211` |
+| 6 ГГц, 5975 МГц, домен `FR`: отправка MGMT/RTS/DATA | ⚠️ статус отправки есть, ACK нет: приёмника не было |
+| 6 ГГц, приём | ❓ 0 кадров на 24 каналах; ни одна соседняя точка не объявляет 6 ГГц BSS |
+| `STA` + monitor | `STA` работает (0% потерь ping), monitor видит только кадры своего `STA` |
+| `AP` + monitor | фильтр не меняется, ошибок нет; обмен `AP` с клиентом не проверялся |
 
-## Проверялось только на ранней версии патча
-
-С тех пор запуск monitor и значения по умолчанию изменились, повторно это **не проверялось**:
-
-- приём на DFS-каналах (только пассивный);
-- приём на 6 ГГц (PSC-каналы);
-- переключение по 45 частотам в течение 10 минут (`soak.sh`).
+Проверялось на более ранней ревизии и не повторялось: `aireplay-ng --test`,
+цикл `airmon-ng`, перебор частот `soak.sh`.
 
 ## Ограничения
 
-- **Инъекция неполная.** Отправляются только management-кадры. Кадры данных и control
-  отбрасываются, поэтому всё, что на них построено, не работает.
-  `Injection is working!` не означает, что работают все режимы `aireplay-ng`.
-- **Unicast выключен по умолчанию.** Перед unicast-кадром драйвер создаёт на вспомогательном
-  vdev временный peer получателя (так делает `ath10k` при передаче вне канала) и ждёт статус
-  отправки. Если статус не пришёл за 1 с, unicast отключается до перезапуска monitor.
-  Один ранний тест с адресными кадрами без peer закончился падением прошивки
-  (`MHI_CB_EE_RDDM`). В нём шли и кадры данных, которые теперь отбрасываются, поэтому точная
-  причина того падения не доказана. Проверено только на одной точке доступа и одном канале.
-  Включить до перезагрузки:
-  `echo 1 | sudo tee /sys/module/ath11k/parameters/monitor_tx_unicast`
-- **Статус отправки ненадёжен.** В одном прогоне прошивка вернула status 0 (успех) для
-  кадров на несуществующий адрес, в другом status 3. Поэтому отметке ACK для
-  инжектированного кадра доверять нельзя. Доставку подтверждают только ответы получателя.
-- **5 ГГц, отправка.** Регуляторный домен прошивки (проверено с `FR`) помечает 5170-5250 МГц
-  как `PASSIVE-SCAN`: передавать первым нельзя. Драйвер соблюдает этот флаг.
+- **Кадры monitor по параметрам.** Без `monitor_tx_unicast`, `monitor_tx_data` и
+  `monitor_tx_ctl` отправляются только broadcast management-кадры. Защищённые data-кадры
+  отбрасываются.
+- **Повторы.** Одноадресный кадр без ACK оборудование повторяет. На RTS точка отвечает CTS,
+  а не ACK, поэтому один инжектированный RTS уходит в эфир около 16 раз
+  (`monitor_tx_ctl=1`) или около 12 раз (`2`, медианы по числу принятых CTS).
+  Параметры TX в `WMI` драйвер не передаёт.
+- **Статус отправки `WMI`.** 0 получали на подтверждённые ACK кадры, 3 на кадры без ACK,
+  1 изредка (RTS, и с CTS, и без). В исходниках ядра названий кодов нет. По нумерации
+  `WMI_MGMT_TX_COMP_TYPE_*` драйвера Qualcomm `qcacld` это OK, DISCARD (1) и NO_ACK (3).
+  В одном раннем прогоне status 0 вернулся для несуществующего адреса.
+- **Скорость.** Каждый unicast-кадр создаёт и удаляет временный peer, для DATA ещё
+  запускается и останавливается вспомогательный vdev: около 50 мс на кадр.
+- **5 ГГц, отправка.** Регуляторный домен прошивки (`FR` и `BR`) помечает все каналы
+  5 ГГц как `PASSIVE-SCAN`/`No IR` (в `FR` часть ещё и `Radar`). `mac80211` отклоняет
+  инжектированный кадр до драйвера (`cfg80211_reg_check_beaconing`), хотя запись в сокет
+  проходит без ошибки. `STA` на тот же канал этого не меняет.
 - **DFS.** Только приём. Передача и вспомогательный vdev на таких каналах не запускаются.
-- **Подключение к сети и смена канала.** Если после загрузки драйвера интерфейс был
-  подключён к точке доступа, monitor остаётся на её канале. Помогает перезагрузка драйвера.
-  `tools/mon.sh` по журналу ядра определяет это и делает перезагрузку сам.
-  В самом драйвере это не исправлено.
+- **`STA` или `AP` вместе с monitor.** Полный фильтр monitor ставится на те же кольца
+  `HAL_RXDMA_BUF`, по которым идут данные `STA`: с ним ping через `STA` теряет 100%.
+  Поэтому при `STA` или `AP` кольца не меняются.
+  `monitor_conc_rx_filter=1` принудительно включает полный фильтр.
+- **Смена канала после `AP` или подключения к сети.** `mac80211` (6.16) передаёт кадр
+  monitor-интерфейсу, только если частота совпадает с `chanreq` его netdev, а у бывшего
+  `AP`/`STA` netdev он остаётся от прежнего канала. Это не ошибка `ath11k`.
+  `tools/mon.sh` пересоздаёт `wlan0`, перезагрузка драйвера не нужна.
 
 ## Установка
 ```bash
@@ -93,6 +91,11 @@ sudo tools/reload.sh        # перезагрузить драйвер и не 
 sudo tools/all.sh           # airodump по всем разрешённым частотам (с DFS и 6 ГГц: см. выше)
 sudo tools/camscan.sh       # поиск скрытых Wi-Fi-камер и Bluetooth-трекеров, отчёт в scans/
 ```
+`tools/tx_probe.rs` отправляет через monitor один кадр (probe request, RTS или data):
+```bash
+rustc -O tools/tx_probe.rs
+sudo ./tx_probe wlan0 <addr1> mgmt|ctl|data
+```
 
 ## Параметры модуля `ath11k`
 Лежат в `/sys/module/ath11k/parameters/`, применяются при следующем запуске monitor.
@@ -100,10 +103,13 @@ sudo tools/camscan.sh       # поиск скрытых Wi-Fi-камер и Blue
 
 | Параметр | По умолчанию | Что делает |
 |---|---|---|
-| `monitor_tx_helper` | 1 | вспомогательный vdev для отправки: 0 выкл, 1 STA. Значения 2-4 экспериментальные |
+| `monitor_tx_helper` | 1 | вспомогательный vdev для отправки: 0 выкл, 1 STA, 4 AP (не проверялся). 2 и 3 не поддерживаются |
 | `monitor_tx_chanfreq` | Y | передавать частоту канала вместе с кадром (без этого отправка не работала) |
 | `monitor_tx_unicast` | N | отправлять unicast management-кадры (экспериментально) |
-| `monitor_tx_debug` | N | писать в `dmesg` статус каждого инжектированного management-кадра |
+| `monitor_tx_data` | 0 | unicast data через datapath: 0 выкл, 1 `tcl_metadata` vdev, 2 `tcl_metadata` peer |
+| `monitor_tx_ctl` | 0 | unicast control: 0 выкл, 1 через `WMI TX`, 2 через datapath |
+| `monitor_conc_rx_filter` | N | полный фильтр monitor даже при `STA`/`AP` (ломает приём данных `STA`) |
+| `monitor_tx_debug` | N | писать в `dmesg` статус отправки; при остановке monitor ещё счётчики TX и ресурсов |
 | `monitor_passive` | N | запускать monitor пассивным на всех каналах |
 | `monitor_recreate` | N | пересоздавать monitor vdev при каждом запуске |
 | `monitor_self_peer` | N | создавать self peer для monitor vdev |
@@ -128,31 +134,31 @@ the mode but it is broken (host hangs, IOMMU faults, station RX breaks afterward
 This experimental patch fixes the driver paths for chips without `rxdma1` and adds a limited
 monitor TX path. Tested on one machine only (ThinkPad X13 Gen 3, kernel 6.16.8).
 
-Verified with the current version:
+Verified with the current version (TX on channel 11 against one own AP):
 
-- RX on channels 1, 6, 11 and 44 (44 on the previous revision; no beacons captured on
-  36, 48, 149; cause unknown);
-- `aireplay-ng --test` reports `Injection is working!` on channels 1, 6, 11;
-- with `monitor_tx_unicast=1`, against one own AP on channel 11: `aireplay-ng --test -a`
-  30/30 in 5 runs, bursts of 1/10/50 frames, receiver and channel switching on the fly;
-- 3 minutes of hopping over all allowed frequencies at 0.25 s without kernel errors
-  (reception on each frequency was not checked);
-- the `airmon-ng` start / test / stop cycle on channel 1 (earlier build), station Wi-Fi
-  after monitor mode.
+- monitor-only RX of other networks on 2.4 GHz, 5 GHz channels 36-48 and DFS channel 100
+  (passive);
+- 300 s mixed unicast stream: 1911 of 1911 frames completed, no kernel messages;
+  management and data frames were all ACKed;
+- RTS is answered with CTS;
+- on 6 GHz (5975 MHz, `FR`) TX completes without ACK (no receiver); no 6 GHz RX was seen
+  and no nearby AP announces a 6 GHz BSS;
+- with a `STA` vif the station keeps working and the monitor only sees its frames; the full
+  monitor filter breaks station data RX. An `AP` vif is treated the same way; AP traffic
+  with a client was not tested.
 
 Limits:
 
-- only **management** frames are transmitted; data and control frames are dropped;
-- unicast is off by default. The driver creates a temporary peer for the receiver on the
-  helper vdev. An early unicast test without it ended in a firmware crash; data frames were
-  also sent in that test, so the exact cause is not proven;
-- the firmware tx status is unreliable: status 0 was once returned for a nonexistent
-  receiver, so do not trust the ACK flag of injected frames;
-- no TX on 5 GHz where the regulatory domain says `PASSIVE-SCAN` (seen with `FR`);
-  DFS is receive-only;
-- after a station association the monitor stays on that channel until the driver is reloaded
-  (`tools/mon.sh` does this automatically);
-- DFS RX, 6 GHz RX and the 10 minute hopping soak were verified only with an earlier version.
+- unicast management, control and data frames are opt-in (module parameters);
+- unicast frames without ACK are retried by the hardware: one injected RTS goes on air
+  about 12-16 times;
+- about 50 ms per unicast frame (temporary peer per frame);
+- no TX on 5 GHz while the channels are `No IR`; `mac80211` rejects the frame; DFS is
+  receive-only;
+- after AP or station use `mac80211` 6.16 filters monitor frames by the old channel of the
+  netdev; `tools/mon.sh` recreates `wlan0`;
+- `aireplay-ng`, `airmon-ng` and the hopping soak were verified only with earlier
+  revisions.
 
 Install: `sudo ./install.sh` (DKMS, original module untouched). Details: [PORTING.md](PORTING.md).
 
