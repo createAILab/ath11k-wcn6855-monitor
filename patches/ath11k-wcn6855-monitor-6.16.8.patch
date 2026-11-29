@@ -1,0 +1,409 @@
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -35,6 +35,11 @@
+ 
+ bool ath11k_ftm_mode;
+ module_param_named(ftm_mode, ath11k_ftm_mode, bool, 0444);
++
++bool ath11k_monitor_dfs = true;
++module_param_named(monitor_dfs, ath11k_monitor_dfs, bool, 0644);
++MODULE_PARM_DESC(monitor_dfs, "Allow passive monitor mode on DFS channels (WCN6855)");
++EXPORT_SYMBOL(ath11k_monitor_dfs);
+ MODULE_PARM_DESC(ftm_mode, "Boots up in factory test mode");
+ 
+ static const struct ath11k_hw_params ath11k_hw_params[] = {
+@@ -427,7 +432,7 @@
+ 					BIT(NL80211_IFTYPE_P2P_DEVICE) |
+ 					BIT(NL80211_IFTYPE_P2P_CLIENT) |
+ 					BIT(NL80211_IFTYPE_P2P_GO),
+-		.supports_monitor = false,
++		.supports_monitor = true,
+ 		.full_monitor_mode = false,
+ 		.supports_shadow_regs = true,
+ 		.idle_ps = true,
+@@ -516,7 +521,7 @@
+ 					BIT(NL80211_IFTYPE_P2P_DEVICE) |
+ 					BIT(NL80211_IFTYPE_P2P_CLIENT) |
+ 					BIT(NL80211_IFTYPE_P2P_GO),
+-		.supports_monitor = false,
++		.supports_monitor = true,
+ 		.supports_shadow_regs = true,
+ 		.idle_ps = true,
+ 		.supports_sta_ps = true,
+@@ -2329,6 +2334,7 @@
+ 		wake_up(&ar->txmgmt_empty_waitq);
+ 
+ 		ar->monitor_vdev_id = -1;
++		ar->monitor_vdev_started_once = false;
+ 		clear_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags);
+ 		clear_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags);
+ 	}
+--- a/drivers/net/wireless/ath/ath11k/core.h
++++ b/drivers/net/wireless/ath/ath11k/core.h
+@@ -58,6 +58,7 @@
+ 
+ extern unsigned int ath11k_frame_mode;
+ extern bool ath11k_ftm_mode;
++extern bool ath11k_monitor_dfs;
+ 
+ #define ATH11K_SCAN_TIMEOUT_HZ (20 * HZ)
+ 
+@@ -768,6 +769,10 @@
+ 	u32 last_ppdu_id;
+ 	u32 cached_ppdu_id;
+ 	int monitor_vdev_id;
++	/* WCN6855: firmware only retunes monitor vdev on restart */
++	bool monitor_vdev_started_once;
++	/* jiffies of the last monitor vdev recreate (rate limit retunes) */
++	unsigned long monitor_last_retune;
+ 	struct completion fw_mode_reset;
+ 	u8 ftm_msgref;
+ #ifdef CONFIG_ATH11K_DEBUGFS
+--- a/drivers/net/wireless/ath/ath11k/dp.c
++++ b/drivers/net/wireless/ath/ath11k/dp.c
+@@ -843,7 +843,15 @@
+ 		for (j = 0; j < ab->hw_params.num_rxdma_per_pdev; j++) {
+ 			int id = i * ab->hw_params.num_rxdma_per_pdev + j;
+ 
+-			if (ab->hw_params.ring_mask->rxdma2host[grp_id] & BIT(id)) {
++			/* On chips without rxdma1 (WCN6855/QCA6390) monitor
++			 * destination descriptors arrive on rxdma_err_dst_ring
++			 * and are consumed by the monitor reap timer. Don't
++			 * race with it here, or buffers get unmapped twice.
++			 */
++			if ((ab->hw_params.ring_mask->rxdma2host[grp_id] & BIT(id)) &&
++			    !(!ab->hw_params.rxdma1_enable &&
++			      test_bit(ATH11K_FLAG_MONITOR_STARTED,
++				       &ath11k_ab_to_ar(ab, id)->monitor_flags))) {
+ 				work_done = ath11k_dp_process_rxdma_err(ab, id, budget);
+ 				budget -= work_done;
+ 				tot_work_done += work_done;
+--- a/drivers/net/wireless/ath/ath11k/dp_rx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_rx.c
+@@ -445,8 +445,9 @@
+ 		/* TODO: Understand where internal driver does this dma_unmap
+ 		 * of rxdma_buffer.
+ 		 */
+-		dma_unmap_single(ar->ab->dev, ATH11K_SKB_RXCB(skb)->paddr,
+-				 skb->len + skb_tailroom(skb), DMA_FROM_DEVICE);
++		if (!ATH11K_SKB_RXCB(skb)->unmapped)
++			dma_unmap_single(ar->ab->dev, ATH11K_SKB_RXCB(skb)->paddr,
++					 skb->len + skb_tailroom(skb), DMA_FROM_DEVICE);
+ 		dev_kfree_skb_any(skb);
+ 	}
+ 
+@@ -2353,7 +2354,7 @@
+ 				     rate_mcs);
+ 			break;
+ 		}
+-		rx_status->nss = nss;
++		rx_status->nss = nss ? nss : 1; /* desc may carry 0 (WCN6855 monitor) */
+ 		if (sgi)
+ 			rx_status->enc_flags |= RX_ENC_FLAG_SHORT_GI;
+ 		rx_status->bw = ath11k_mac_bw_to_mac80211_bw(bw);
+@@ -2370,7 +2371,7 @@
+ 			break;
+ 		}
+ 		rx_status->encoding = RX_ENC_HE;
+-		rx_status->nss = nss;
++		rx_status->nss = nss ? nss : 1; /* desc may carry 0 (WCN6855 monitor) */
+ 		rx_status->he_gi = ath11k_mac_he_gi_to_nl80211_he_gi(sgi);
+ 		rx_status->bw = ath11k_mac_bw_to_mac80211_bw(bw);
+ 		break;
+@@ -2659,6 +2660,11 @@
+ 				   cookie);
+ 		mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, cookie);
+ 
++		/* Cookie carries the rxdma mac id (0..1 on WCN6855), not the pdev
++		 * index; single-pdev chips have only pdevs[0] -> NULL ar crash.
++		 */
++		mac_id = ath11k_hw_mac_id_to_pdev_id(&ab->hw_params, mac_id);
++
+ 		if (unlikely(buf_id == 0))
+ 			continue;
+ 
+@@ -2677,9 +2683,10 @@
+ 		spin_unlock_bh(&rx_ring->idr_lock);
+ 
+ 		rxcb = ATH11K_SKB_RXCB(msdu);
+-		dma_unmap_single(ab->dev, rxcb->paddr,
+-				 msdu->len + skb_tailroom(msdu),
+-				 DMA_FROM_DEVICE);
++		if (!rxcb->unmapped)
++			dma_unmap_single(ab->dev, rxcb->paddr,
++					 msdu->len + skb_tailroom(msdu),
++					 DMA_FROM_DEVICE);
+ 
+ 		num_buffs_reaped[mac_id]++;
+ 
+@@ -3770,9 +3777,10 @@
+ 	spin_unlock_bh(&rx_ring->idr_lock);
+ 
+ 	rxcb = ATH11K_SKB_RXCB(msdu);
+-	dma_unmap_single(ar->ab->dev, rxcb->paddr,
+-			 msdu->len + skb_tailroom(msdu),
+-			 DMA_FROM_DEVICE);
++	if (!rxcb->unmapped)
++		dma_unmap_single(ar->ab->dev, rxcb->paddr,
++				 msdu->len + skb_tailroom(msdu),
++				 DMA_FROM_DEVICE);
+ 
+ 	if (drop) {
+ 		dev_kfree_skb_any(msdu);
+@@ -3893,6 +3901,7 @@
+ 
+ 			mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID,
+ 					   msdu_cookies[i]);
++			mac_id = ath11k_hw_mac_id_to_pdev_id(&ab->hw_params, mac_id);
+ 
+ 			ar = ab->pdevs[mac_id].ar;
+ 
+@@ -4167,6 +4176,7 @@
+ 
+ 		buf_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, err_info.cookie);
+ 		mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, err_info.cookie);
++		mac_id = ath11k_hw_mac_id_to_pdev_id(&ab->hw_params, mac_id);
+ 
+ 		ar = ab->pdevs[mac_id].ar;
+ 		rx_ring = &ar->dp.rx_refill_buf_ring;
+@@ -4184,9 +4194,10 @@
+ 		spin_unlock_bh(&rx_ring->idr_lock);
+ 
+ 		rxcb = ATH11K_SKB_RXCB(msdu);
+-		dma_unmap_single(ab->dev, rxcb->paddr,
+-				 msdu->len + skb_tailroom(msdu),
+-				 DMA_FROM_DEVICE);
++		if (!rxcb->unmapped)
++			dma_unmap_single(ab->dev, rxcb->paddr,
++					 msdu->len + skb_tailroom(msdu),
++					 DMA_FROM_DEVICE);
+ 
+ 		num_buffs_reaped[mac_id]++;
+ 		total_num_buffs_reaped++;
+@@ -4310,9 +4321,14 @@
+ 			spin_unlock_bh(&rx_ring->idr_lock);
+ 
+ 			rxcb = ATH11K_SKB_RXCB(skb);
+-			dma_unmap_single(ab->dev, rxcb->paddr,
+-					 skb->len + skb_tailroom(skb),
+-					 DMA_FROM_DEVICE);
++			/* The monitor path (no rxdma1) may already have
++			 * unmapped this buffer; unmapping it again would tear
++			 * down an IOVA reused by another buffer (IO_PAGE_FAULT).
++			 */
++			if (!rxcb->unmapped)
++				dma_unmap_single(ab->dev, rxcb->paddr,
++						 skb->len + skb_tailroom(skb),
++						 DMA_FROM_DEVICE);
+ 			dev_kfree_skb_any(skb);
+ 
+ 			num_buf_freed++;
+@@ -5040,11 +5056,26 @@
+ 	u8 *ptr = NULL;
+ 
+ 	rxs->flag |= RX_FLAG_MACTIME_START;
+-	rxs->signal = ppduinfo->rssi_comb + ATH11K_DEFAULT_NOISE_FLOOR;
++	/* With HW db2dbm conversion (WCN6855) rssi_comb is already a signed
++	 * dBm value; adding the noise floor again gave nonsense like +93 dBm.
++	 */
++	if (test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT,
++		     ar->ab->wmi_ab.svc_map))
++		rxs->signal = (s8)ppduinfo->rssi_comb;
++	else
++		rxs->signal = ppduinfo->rssi_comb + ATH11K_DEFAULT_NOISE_FLOOR;
+ 
+ 	if (ppduinfo->nss)
+ 		rxs->nss = ppduinfo->nss;
+ 
++	/* Monitor descriptors on WCN6855 sometimes carry nss 0 for VHT/HE;
++	 * mac80211 then WARNs and drops the frame. At least one stream
++	 * was received.
++	 */
++	if ((rxs->encoding == RX_ENC_VHT || rxs->encoding == RX_ENC_HE) &&
++	    !rxs->nss)
++		rxs->nss = 1;
++
+ 	if (ppduinfo->he_mu_flags) {
+ 		rxs->flag |= RX_FLAG_RADIOTAP_HE_MU;
+ 		rxs->encoding = RX_ENC_HE;
+--- a/drivers/net/wireless/ath/ath11k/dp_tx.c
++++ b/drivers/net/wireless/ath/ath11k/dp_tx.c
+@@ -1234,6 +1234,24 @@
+ 							       1024,
+ 							       &tlv_filter);
+ 		}
++	} else {
++		/* Leaving monitor on chips without rxdma1: put the normal rx
++		 * ring back to full-size buffers and filter-pass data only.
++		 * Otherwise station rx keeps getting 1024-byte split monitor
++		 * buffers (WARN in ath11k_dp_rx_msdu_coalesce/undecap).
++		 */
++		struct htt_rx_ring_tlv_filter normal = {0};
++
++		normal.rx_filter = HTT_RX_MON_FILTER_TLV_FLAGS_MON_BUF_RING;
++		normal.pkt_filter_flags3 = HTT_RX_FP_DATA_FILTER_FLASG3;
++		for (i = 0; i < ab->hw_params.num_rxdma_per_pdev; i++) {
++			ring_id = dp->rx_mac_buf_ring[i].ring_id;
++			ret = ath11k_dp_tx_htt_rx_filter_setup(ar->ab, ring_id,
++							       dp->mac_id + i,
++							       HAL_RXDMA_BUF,
++							       DP_RX_BUFFER_SIZE,
++							       &normal);
++		}
+ 	}
+ 
+ 	if (ret)
+--- a/drivers/net/wireless/ath/ath11k/mac.c
++++ b/drivers/net/wireless/ath/ath11k/mac.c
+@@ -919,6 +919,8 @@
+ 	*def = &conf->def;
+ }
+ 
++#define ATH11K_MON_RETUNE_MIN_MS 500
++
+ static int ath11k_mac_monitor_vdev_start(struct ath11k *ar, int vdev_id,
+ 					 struct cfg80211_chan_def *chandef)
+ {
+@@ -948,6 +950,72 @@
+ 
+ 	arg.channel.passive = !!(chandef->chan->flags & IEEE80211_CHAN_NO_IR);
+ 
++	/* Monitor only listens. Don't arm radar detection/CAC in firmware on
++	 * DFS channels: on WCN6855 that hung firmware and the whole host.
++	 * Passive receive needs no radar detection (nothing is transmitted).
++	 */
++	if (!ar->ab->hw_params.rxdma1_enable) {
++		arg.channel.chan_radar = false;
++		arg.channel.passive = true;
++	}
++
++	/* WCN6855 firmware keeps the radio on the channel the monitor vdev
++	 * was first started on; a stop/start on another channel is ignored.
++	 * Recreate the vdev so every start is a "first" start.
++	 */
++	if (ar->monitor_vdev_started_once) {
++		struct ath11k_pdev *pdev = ar->pdev;
++		unsigned long next = ar->monitor_last_retune +
++				     msecs_to_jiffies(ATH11K_MON_RETUNE_MIN_MS);
++
++		/* Rapid back-to-back vdev delete/create (channel hopping
++		 * tools) eventually wedged the firmware and the host.
++		 * Give the firmware time to settle between retunes.
++		 */
++		if (time_before(jiffies, next))
++			msleep(jiffies_to_msecs(next - jiffies));
++		ar->monitor_last_retune = jiffies;
++		struct vdev_create_params cparam = {};
++		u8 zero_addr[ETH_ALEN] = {};
++		u16 nss;
++
++		reinit_completion(&ar->vdev_delete_done);
++		ret = ath11k_wmi_vdev_delete(ar, vdev_id);
++		if (ret) {
++			ath11k_warn(ar->ab, "failed to delete monitor vdev %d for retune: %d\n",
++				    vdev_id, ret);
++			return ret;
++		}
++		if (!wait_for_completion_timeout(&ar->vdev_delete_done,
++						 ATH11K_VDEV_DELETE_TIMEOUT_HZ)) {
++			ath11k_warn(ar->ab, "timeout deleting monitor vdev %d for retune\n",
++				    vdev_id);
++			return -ETIMEDOUT;
++		}
++		ar->monitor_vdev_started_once = false;
++
++		cparam.if_id = vdev_id;
++		cparam.type = WMI_VDEV_TYPE_MONITOR;
++		cparam.subtype = WMI_VDEV_SUBTYPE_NONE;
++		cparam.pdev_id = pdev->pdev_id;
++		if (pdev->cap.supported_bands & WMI_HOST_WLAN_2G_CAP) {
++			cparam.chains[NL80211_BAND_2GHZ].tx = ar->num_tx_chains;
++			cparam.chains[NL80211_BAND_2GHZ].rx = ar->num_rx_chains;
++		}
++		if (pdev->cap.supported_bands & WMI_HOST_WLAN_5G_CAP) {
++			cparam.chains[NL80211_BAND_5GHZ].tx = ar->num_tx_chains;
++			cparam.chains[NL80211_BAND_5GHZ].rx = ar->num_rx_chains;
++		}
++		ret = ath11k_wmi_vdev_create(ar, zero_addr, &cparam);
++		if (ret) {
++			ath11k_warn(ar->ab, "failed to recreate monitor vdev %d: %d\n",
++				    vdev_id, ret);
++			return ret;
++		}
++		nss = get_num_chains(ar->cfg_tx_chainmask) ? : 1;
++		ath11k_wmi_vdev_set_param_cmd(ar, vdev_id, WMI_VDEV_PARAM_NSS, nss);
++	}
++
+ 	reinit_completion(&ar->vdev_setup_done);
+ 	reinit_completion(&ar->vdev_delete_done);
+ 
+@@ -972,8 +1040,9 @@
+ 		goto vdev_stop;
+ 	}
+ 
+-	ath11k_dbg(ar->ab, ATH11K_DBG_MAC, "monitor vdev %i started\n",
+-		   vdev_id);
++	ar->monitor_vdev_started_once = true;
++	ath11k_dbg(ar->ab, ATH11K_DBG_MAC, "monitor vdev %i started on %u MHz\n",
++		   vdev_id, channel->center_freq);
+ 
+ 	return 0;
+ 
+@@ -1073,6 +1142,7 @@
+ 		ath11k_warn(ar->ab, "failed to request monitor vdev %i creation: %d\n",
+ 			    ar->monitor_vdev_id, ret);
+ 		ar->monitor_vdev_id = -1;
++		ar->monitor_vdev_started_once = false;
+ 		return ret;
+ 	}
+ 
+@@ -1105,6 +1175,7 @@
+ err_vdev_del:
+ 	ath11k_wmi_vdev_delete(ar, ar->monitor_vdev_id);
+ 	ar->monitor_vdev_id = -1;
++	ar->monitor_vdev_started_once = false;
+ 	return ret;
+ }
+ 
+@@ -1139,6 +1210,7 @@
+ 		ar->ab->free_vdev_map |= 1LL << (ar->monitor_vdev_id);
+ 		ar->num_created_vdevs--;
+ 		ar->monitor_vdev_id = -1;
++		ar->monitor_vdev_started_once = false;
+ 		clear_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags);
+ 	}
+ 
+@@ -7063,6 +7135,7 @@
+ 	if (arvif->vdev_type == WMI_VDEV_TYPE_MONITOR) {
+ 		clear_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags);
+ 		ar->monitor_vdev_id = -1;
++		ar->monitor_vdev_started_once = false;
+ 	} else if (test_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags) &&
+ 		   !test_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags)) {
+ 		ret = ath11k_mac_monitor_vdev_delete(ar);
+@@ -8101,6 +8174,17 @@
+ 	}
+ 
+ 	if (arvif->vdev_type == WMI_VDEV_TYPE_MONITOR) {
++		/* WCN6855/QCA6390 (no rxdma1): monitor on a radar (DFS)
++		 * channel hangs the firmware and the whole machine. Refuse.
++		 */
++		if (!ab->hw_params.rxdma1_enable && !ath11k_monitor_dfs &&
++		    (ctx->def.chan->flags & IEEE80211_CHAN_RADAR)) {
++			ath11k_warn(ab, "monitor on DFS channel %u MHz disabled (ath11k monitor_dfs=0)\n",
++				    ctx->def.chan->center_freq);
++			ret = -EOPNOTSUPP;
++			goto out;
++		}
++
+ 		ret = ath11k_mac_monitor_start(ar);
+ 		if (ret) {
+ 			ath11k_warn(ar->ab, "failed to start monitor during vif channel context assignment: %d",
+@@ -10627,6 +10711,7 @@
+ 		clear_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags);
+ 
+ 		ar->monitor_vdev_id = -1;
++		ar->monitor_vdev_started_once = false;
+ 		clear_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags);
+ 		ar->vdev_id_11d_scan = ATH11K_11D_INVALID_VDEV_ID;
+ 		init_completion(&ar->completed_11d_scan);
