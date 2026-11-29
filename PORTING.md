@@ -101,4 +101,6 @@ sudo cat /var/lib/systemd/pstore/*/*/dmesg.txt
 ## Known limits
 - Two processes switching channels at once produced `IO_PAGE_FAULT` once (before fixes 3 and 9).
   Keep one channel controller.
-- Injection not tested.
+- Frame injection does not work: the monitor vdev is receive-only, there is no TX path for it.
+  `aireplay-ng --test` and a raw AF_PACKET send both leave `tx_packets` at 0 (the raw send
+  returns ENETDOWN). Adding a monitor TX path would be a separate, much larger change.
