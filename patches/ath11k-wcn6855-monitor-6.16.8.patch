@@ -264,7 +264,7 @@
  static int ath11k_mac_monitor_vdev_start(struct ath11k *ar, int vdev_id,
  					 struct cfg80211_chan_def *chandef)
  {
-@@ -948,6 +950,72 @@
+@@ -948,6 +950,77 @@
  
  	arg.channel.passive = !!(chandef->chan->flags & IEEE80211_CHAN_NO_IR);
  
@@ -290,9 +290,14 @@
 +		 * tools) eventually wedged the firmware and the host.
 +		 * Give the firmware time to settle between retunes.
 +		 */
-+		if (time_before(jiffies, next))
-+			msleep(jiffies_to_msecs(next - jiffies));
-+		ar->monitor_last_retune = jiffies;
++		/* monitor_last_retune == 0 means "never"; jiffies starts
++		 * negative after boot, so don't compare against 0.
++		 */
++		if (ar->monitor_last_retune && time_before(jiffies, next))
++			msleep(min_t(unsigned int,
++				     jiffies_to_msecs(next - jiffies),
++				     ATH11K_MON_RETUNE_MIN_MS));
++		ar->monitor_last_retune = jiffies ? : 1;
 +		struct vdev_create_params cparam = {};
 +		u8 zero_addr[ETH_ALEN] = {};
 +		u16 nss;
@@ -337,7 +342,7 @@
  	reinit_completion(&ar->vdev_setup_done);
  	reinit_completion(&ar->vdev_delete_done);
  
-@@ -972,8 +1040,9 @@
+@@ -972,8 +1045,9 @@
  		goto vdev_stop;
  	}
  
@@ -349,7 +354,7 @@
  
  	return 0;
  
-@@ -1073,6 +1142,7 @@
+@@ -1073,6 +1147,7 @@
  		ath11k_warn(ar->ab, "failed to request monitor vdev %i creation: %d\n",
  			    ar->monitor_vdev_id, ret);
  		ar->monitor_vdev_id = -1;
@@ -357,7 +362,7 @@
  		return ret;
  	}
  
-@@ -1105,6 +1175,7 @@
+@@ -1105,6 +1180,7 @@
  err_vdev_del:
  	ath11k_wmi_vdev_delete(ar, ar->monitor_vdev_id);
  	ar->monitor_vdev_id = -1;
@@ -365,7 +370,7 @@
  	return ret;
  }
  
-@@ -1139,6 +1210,7 @@
+@@ -1139,6 +1215,7 @@
  		ar->ab->free_vdev_map |= 1LL << (ar->monitor_vdev_id);
  		ar->num_created_vdevs--;
  		ar->monitor_vdev_id = -1;
@@ -373,7 +378,7 @@
  		clear_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags);
  	}
  
-@@ -7063,6 +7135,7 @@
+@@ -7063,6 +7140,7 @@
  	if (arvif->vdev_type == WMI_VDEV_TYPE_MONITOR) {
  		clear_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags);
  		ar->monitor_vdev_id = -1;
@@ -381,7 +386,7 @@
  	} else if (test_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags) &&
  		   !test_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags)) {
  		ret = ath11k_mac_monitor_vdev_delete(ar);
-@@ -8101,6 +8174,17 @@
+@@ -8101,6 +8179,17 @@
  	}
  
  	if (arvif->vdev_type == WMI_VDEV_TYPE_MONITOR) {
@@ -399,7 +404,7 @@
  		ret = ath11k_mac_monitor_start(ar);
  		if (ret) {
  			ath11k_warn(ar->ab, "failed to start monitor during vif channel context assignment: %d",
-@@ -10627,6 +10711,7 @@
+@@ -10627,6 +10716,7 @@
  		clear_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags);
  
  		ar->monitor_vdev_id = -1;
