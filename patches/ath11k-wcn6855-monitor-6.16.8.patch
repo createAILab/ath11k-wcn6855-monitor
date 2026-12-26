@@ -37,11 +37,11 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/
 +module_param_named(monitor_tx_unicast, ath11k_monitor_tx_unicast, bool, 0644);
 +MODULE_PARM_DESC(monitor_tx_unicast, "Experimental: also transmit injected unicast management frames");
 +
-+unsigned int ath11k_monitor_tx_data;
++unsigned int ath11k_monitor_tx_data = ATH11K_MON_TX_DATA_VDEV_META;
 +module_param_named(monitor_tx_data, ath11k_monitor_tx_data, uint, 0644);
 +MODULE_PARM_DESC(monitor_tx_data, "Experimental: unicast data frames from a monitor vif via ath11k_dp_tx on the helper vdev: 0 off, 1 vdev tcl_metadata, 2 peer tcl_metadata to firmware");
 +
-+unsigned int ath11k_monitor_tx_ctl;
++unsigned int ath11k_monitor_tx_ctl = ATH11K_MON_TX_CTL_WMI;
 +module_param_named(monitor_tx_ctl, ath11k_monitor_tx_ctl, uint, 0644);
 +MODULE_PARM_DESC(monitor_tx_ctl, "Experimental: unicast control frames from a monitor vif: 0 off, 1 WMI_MGMT_TX_SEND, 2 ath11k_dp_tx raw on the helper vdev");
 +
