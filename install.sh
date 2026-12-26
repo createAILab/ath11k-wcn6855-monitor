@@ -10,7 +10,15 @@ KREL=$(uname -r)
 VER=${1:-$(echo "$KREL" | grep -oE '^[0-9]+\.[0-9]+(\.[0-9]+)?')}
 # Kernel series (e.g. 6.16) used to let DKMS auto-rebuild across point releases.
 SERIES=$(echo "$VER" | grep -oE '^[0-9]+\.[0-9]+')
-PATCH=$(ls patches/ath11k-wcn6855-monitor-"$VER".patch 2>/dev/null || ls -v patches/*.patch | tail -1)
+# Pick the patch: exact version, else newest in the same series (6.16.*),
+# else newest overall. Per-series naming (patches/ath11k-...-<ver>.patch) lets
+# a major kernel jump ship its own patch without disturbing older series.
+PATCH=patches/ath11k-wcn6855-monitor-"$VER".patch
+if [ ! -f "$PATCH" ]; then
+  PATCH=$(ls -v patches/ath11k-wcn6855-monitor-"$SERIES".*.patch 2>/dev/null | tail -1)
+  [ -n "$PATCH" ] || PATCH=$(ls -v patches/*.patch 2>/dev/null | tail -1)
+fi
+[ -n "$PATCH" ] && [ -f "$PATCH" ] || { echo "No patch found in patches/"; exit 1; }
 echo "Kernel: $KREL  source: v$VER  patch: $PATCH"
 for p in git make dkms; do command -v $p >/dev/null || { echo "Install $p first"; exit 1; }; done
 [ -d /lib/modules/$KREL/build ] || { echo "Install kernel headers: apt install linux-headers-$KREL"; exit 1; }
