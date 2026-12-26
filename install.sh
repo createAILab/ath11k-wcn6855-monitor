@@ -8,6 +8,8 @@ set -e
 cd "$(dirname "$0")"; HERE=$PWD
 KREL=$(uname -r)
 VER=${1:-$(echo "$KREL" | grep -oE '^[0-9]+\.[0-9]+(\.[0-9]+)?')}
+# Kernel series (e.g. 6.16) used to let DKMS auto-rebuild across point releases.
+SERIES=$(echo "$VER" | grep -oE '^[0-9]+\.[0-9]+')
 PATCH=$(ls patches/ath11k-wcn6855-monitor-"$VER".patch 2>/dev/null || ls -v patches/*.patch | tail -1)
 echo "Kernel: $KREL  source: v$VER  patch: $PATCH"
 for p in git make dkms; do command -v $p >/dev/null || { echo "Install $p first"; exit 1; }; done
@@ -27,7 +29,7 @@ cp -r "$WORK/linux/drivers/net/wireless/ath/ath11k" "$SRC/ath/"
 cat > "$SRC/dkms.conf" <<CONF
 PACKAGE_NAME="ath11k-wcn6855-monitor"
 PACKAGE_VERSION="$VER"
-BUILD_EXCLUSIVE_KERNEL="^${VER//./\\.}"
+BUILD_EXCLUSIVE_KERNEL="^${SERIES//./\\.}\\."
 MAKE[0]="make -C \${kernel_source_dir} M=\${dkms_tree}/\${PACKAGE_NAME}/\${PACKAGE_VERSION}/build/ath/ath11k CONFIG_ATH11K=m CONFIG_ATH11K_PCI=m CONFIG_ATH11K_AHB= modules"
 CLEAN="make -C \${kernel_source_dir} M=\${dkms_tree}/\${PACKAGE_NAME}/\${PACKAGE_VERSION}/build/ath/ath11k clean"
 BUILT_MODULE_NAME[0]="ath11k"
@@ -36,7 +38,7 @@ DEST_MODULE_LOCATION[0]="/updates/dkms"
 BUILT_MODULE_NAME[1]="ath11k_pci"
 BUILT_MODULE_LOCATION[1]="ath/ath11k/"
 DEST_MODULE_LOCATION[1]="/updates/dkms"
-AUTOINSTALL="no"
+AUTOINSTALL="yes"
 CONF
 sync
 dkms remove -m ath11k-wcn6855-monitor -v "$VER" --all >/dev/null 2>&1 || true
@@ -49,3 +51,11 @@ echo
 echo "Installed. Reload the driver (Wi-Fi drops for ~10 s) or reboot:"
 echo "  sudo sh -c 'sync; modprobe -r ath11k_pci ath11k; modprobe ath11k_pci'"
 echo "Check: iw list | grep -A8 'Supported interface modes'   (must show: monitor)"
+echo
+echo "AUTOINSTALL=yes: DKMS rebuilds this module automatically on $SERIES.x point"
+echo "releases (e.g. $SERIES.9), so a routine kernel update keeps monitor mode."
+echo "A new kernel SERIES (e.g. a $SERIES -> next minor jump) is NOT covered: the"
+echo "~10 patch hunks are pinned to v$VER ath11k source and may not apply. After"
+echo "such an upgrade re-run this script (sudo ./install.sh); if the patch fails to"
+echo "apply, it needs porting -- see PORTING.md. A failed/absent build is safe: the"
+echo "in-tree ath11k stays loaded, so normal Wi-Fi keeps working (just no monitor)."
