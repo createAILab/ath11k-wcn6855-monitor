@@ -1,15 +1,24 @@
 # Porting the patch to a new kernel
 
 The patch lives in `patches/ath11k-wcn6855-monitor-<kernel>.patch` and touches only
-`drivers/net/wireless/ath/ath11k/{core.c,core.h,dp.c,dp_rx.c,dp_tx.c,mac.c,wmi.c}`.
+`drivers/net/wireless/ath/ath11k/{core.c,core.h,dp.c,dp_rx.c,dp_tx.c,dp_tx.h,mac.c,mac.h,wmi.c}`.
 `install.sh` downloads `ath11k` of the requested stable version from git.kernel.org and applies
-the newest patch. If it fails, port each change below by hand (search anchors are given),
-build, then save the result as `patches/ath11k-wcn6855-monitor-<new version>.patch`.
+the best matching patch: the exact-version patch if present, else the newest patch for the
+same kernel series (`ath11k-wcn6855-monitor-<series>.*.patch`), else the newest patch overall.
+If it fails, port each change below by hand (search anchors are given), build, then save the
+result as `patches/ath11k-wcn6855-monitor-<new version>.patch`.
 
 Make a new patch from a fixed tree:
 ```bash
 git -C linux diff -- drivers/net/wireless/ath/ath11k > patches/ath11k-wcn6855-monitor-X.Y.Z.patch
 ```
+
+Per-series patch naming is the path for a **major kernel jump**: save the ported patch as
+`patches/ath11k-wcn6855-monitor-<new version>.patch` (one patch per series, e.g. a 6.17.x
+patch next to the 6.16.x one). `install.sh` then picks it automatically for that series
+without disturbing older series, and an exact-version name still wins when it matches. Keep
+the existing patch format (plain unified diff, `a/`.../`b/` prefixes, no timestamps on the
+`---`/`+++` lines) so diffs between revisions stay minimal.
 
 Test build without installing:
 ```bash
@@ -47,6 +56,29 @@ to `1` (`ATH11K_MON_TX_CTL_WMI`) in `core.c`. Regulatory enforcement in
 `ath11k_mac_mgmt_tx_vdev` (per-frame reject of `DISABLED`/`NO_IR`/`RADAR`) is unchanged,
 so default-on still transmits only where the regdomain allows. This default is
 experimental and needs an on-hardware test after a reboot before being relied on.
+
+## Context-robust hunks
+Three edits were originally single-line, in-place changes and broke on a cosmetic upstream
+change to the exact line (6.17/6.18), so the patch failed to apply there. They were reworked
+as insertions that leave the upstream line untouched, so they survive those changes. The
+6.16.8 result is semantically identical to the earlier revision (verified: applying the patch
+to a pristine v6.16.8 tree differs from the deployed `/usr/src` tree only in these three
+spots), so no reinstall is needed on 6.16.8. The reworked patch applies with zero rejects to
+v6.17.13 and v6.18.70, where the old patch failed on exactly these hunks.
+
+1. **mac.c monitor vdev address** (`ath11k_mac_monitor_vdev_create`). Upstream declares
+   `u8 tmp_addr[6] = {0};` (changed to `{}` in 6.17+). The patch no longer deletes that line;
+   it keeps it (now identical to upstream) and inserts, above the unchanged
+   `ath11k_wmi_vdev_create(ar, tmp_addr, &param)` call:
+   `ath11k_mac_monitor_internal_addr(ar, tmp_addr);` then
+   `ether_addr_copy(ar->monitor_vdev_addr, tmp_addr);`. `ar->monitor_vdev_addr` ends up with
+   the internal address and the create call receives the same bytes as before.
+2. & 3. **dp_rx.c nss clamp** (`ath11k_dp_rx_h_rate`, VHT and HE cases, see #8). An upstream
+   line just above the assignment moved in 6.18, which broke the in-place rewrite. The
+   assignment `rx_status->nss = nss;` is now left as upstream context and the clamp is inserted
+   right after it: `if (!rx_status->nss) rx_status->nss = 1;`.
+
+Prefer insertions over in-place single-line edits whenever porting, for the same reason.
 
 ## The changes, one by one
 
@@ -108,8 +140,10 @@ With `WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT` `rssi_comb` is already signe
 
 ### 8. nss for VHT/HE (`dp_rx.c`, `ath11k_update_radiotap` and `ath11k_dp_rx_h_rate`)
 If `rxs->encoding` is VHT or HE and `rxs->nss == 0`, set `rxs->nss = 1` (mac80211 WARNs
-"Rate marked as an HE rate but data is invalid" and drops the frame otherwise). In
-`ath11k_dp_rx_h_rate` both `rx_status->nss = nss;` lines become `nss ? nss : 1`.
+"Rate marked as an HE rate but data is invalid" and drops the frame otherwise). `ath11k_dp_rx_h_rate` keeps the upstream `rx_status->nss = nss;` line and adds a
+post-assignment fixup right after it (`if (!rx_status->nss) rx_status->nss = 1;`) in both
+the VHT and HE cases, rather than rewriting the assignment in place -- see "Context-robust
+hunks" below.
 
 ### 9. Rate-limit retunes (`mac.c`, `ath11k_mac_monitor_vdev_start`, `core.h`)
 Back-to-back vdev delete/create from fast channel hopping (airodump default 250 ms, 45
