@@ -88,8 +88,22 @@ iw list | grep -A8 'Supported interface modes'                         # дол�
 Удаление: `sudo ./uninstall.sh`, затем перезагрузка.
 
 Патч ставится через DKMS в `/lib/modules/<ядро>/updates/dkms`, исходный модуль ядра не
-меняется. После обновления ядра запусти `sudo ./install.sh` ещё раз. Если патч не
-применяется к новой версии, смотри [PORTING.md](PORTING.md).
+меняется.
+
+**Обновление ядра.** DKMS настроен с `AUTOINSTALL="yes"` и
+`BUILD_EXCLUSIVE_KERNEL="^6\.16\."`, поэтому модуль **пересобирается сам** при выходе
+нового точечного релиза серии 6.16 (например 6.16.9) — обычное обновление ядра больше
+не оставляет вас со стоковым `ath11k` без monitor mode. Переход на новую минорную серию
+(6.17 и т.д.) под автосборку не попадает: ~10 хунков патча привязаны к исходникам
+ath11k v6.16.8 и могут не примениться. После такого обновления запусти
+`sudo ./install.sh` ещё раз; если патч не применяется, его нужно портировать —
+смотри [PORTING.md](PORTING.md). Неудачная или отсутствующая сборка безопасна: остаётся
+загруженным штатный `ath11k`, обычный Wi-Fi работает (только без monitor mode).
+
+**Secure Boot.** На этой машине Secure Boot выключен, поэтому MOK-подпись не требуется.
+Если Secure Boot когда-нибудь включат, DKMS-модуль нужно будет подписать и
+зарегистрировать ключ (`mokutil --import /var/lib/dkms/mok.pub`), иначе ядро откажется
+его грузить.
 
 ## Использование (`tools/`)
 Скрипты рассчитаны на интерфейс `wlan0` и NetworkManager.
@@ -116,8 +130,8 @@ sudo ./tx_probe wlan0 <addr1> mgmt|ctl|data
 | `monitor_tx_helper` | 1 | вспомогательный vdev для отправки: 0 выкл, 1 STA, 4 AP (не проверялся). 2 и 3 не поддерживаются |
 | `monitor_tx_chanfreq` | Y | передавать частоту канала вместе с кадром (без этого отправка не работала) |
 | `monitor_tx_unicast` | N | отправлять unicast management-кадры (экспериментально) |
-| `monitor_tx_data` | 0 | unicast data через datapath: 0 выкл, 1 `tcl_metadata` vdev, 2 `tcl_metadata` peer |
-| `monitor_tx_ctl` | 0 | unicast control: 0 выкл, 1 через `WMI TX`, 2 через datapath |
+| `monitor_tx_data` | 1 | unicast data через datapath: 0 выкл, 1 `tcl_metadata` vdev, 2 `tcl_metadata` peer |
+| `monitor_tx_ctl` | 1 | unicast control: 0 выкл, 1 через `WMI TX`, 2 через datapath |
 | `monitor_tx_ctl_retry` | 1 | лимит повторов control через `WMI TX`: 1-15, 0 — по умолчанию прошивки |
 | `monitor_conc_rx_filter` | N | отладка: полный фильтр monitor даже при `STA`/`AP` (останавливает приём их данных) |
 | `monitor_tx_debug` | N | писать в `dmesg` статус отправки; при остановке monitor ещё счётчики TX и ресурсов |
@@ -125,6 +139,16 @@ sudo ./tx_probe wlan0 <addr1> mgmt|ctl|data
 | `monitor_recreate` | N | пересоздавать monitor vdev при каждом запуске |
 | `monitor_self_peer` | N | создавать self peer для monitor vdev |
 | `monitor_dfs` | Y | разрешить пассивный monitor на DFS-каналах |
+
+`monitor_tx_data=1` и `monitor_tx_ctl=1` теперь включены по умолчанию (раньше были
+`0`). Это экспериментально и **требует проверки на железе после перезагрузки** перед
+тем, как на это полагаться. Регуляторные ограничения остаются: `ath11k_mac_mgmt_tx_vdev`
+по-прежнему отклоняет каждый кадр на каналах `DISABLED`/`NO_IR`/`RADAR`, поэтому
+включение по умолчанию всё равно передаёт только там, где разрешает regdomain
+(2.4 ГГц; на 5/6 ГГц `No IR` остаётся приёмным). `monitor_self_peer` остаётся `N` и
+включать его нельзя: `WMI_PEER_CREATE` на собственный адрес vdev вешает прошивку
+(MHI_CB_EE_RDDM); драйвер дополнительно отклоняет такой self-peer в
+`ath11k_mac_monitor_tx_peer_set`.
 
 ## Важно
 - Пока включён monitor, интернета по Wi-Fi нет. Используй кабель или USB-модем.
@@ -162,7 +186,12 @@ Verified with the current version (TX on channel 11 against one own AP):
 
 Limits:
 
-- unicast management, control and data frames are opt-in (module parameters);
+- unicast control and data frames are now on by default (`monitor_tx_ctl=1`,
+  `monitor_tx_data=1`); this default is experimental and must be re-verified on
+  hardware after a reboot. Unicast management frames stay opt-in
+  (`monitor_tx_unicast`). Regulatory enforcement is unchanged: `ath11k_mac_mgmt_tx_vdev`
+  still rejects every frame on `DISABLED`/`NO IR`/`RADAR` channels, so default-on only
+  transmits where the regdomain allows;
 - unicast frames without ACK are retried by the hardware. For control frames sent with
   WMI TX the driver limits this (`monitor_tx_ctl_retry`, default 1: two transmissions
   instead of about 16); no working limit was found for the datapath (about 12);

@@ -17,6 +17,37 @@ make -C /lib/modules/$(uname -r)/build M=$PWD/linux/drivers/net/wireless/ath/ath
      CONFIG_ATH11K=m CONFIG_ATH11K_PCI=m CONFIG_ATH11K_AHB= modules
 ```
 
+## Kernel upgrades (DKMS autoinstall)
+`install.sh` writes a `dkms.conf` with `AUTOINSTALL="yes"` and
+`BUILD_EXCLUSIVE_KERNEL="^<series>\."` (e.g. `^6\.16\.`). As a result:
+
+- **Point releases of the same series** (6.16.8 -> 6.16.9, 6.16.10, ...) rebuild
+  automatically on upgrade, because the ath11k source is stable across a stable series.
+  Without this the module was pinned to exactly one kernel and silently disappeared on
+  any kernel bump, leaving stock `ath11k` and no monitor mode.
+- **A new minor/major series** (6.16 -> 6.17, ...) is intentionally *not* auto-built:
+  the patch hunks are cut against v6.16.8 ath11k source and may not apply or compile.
+  `BUILD_EXCLUSIVE_KERNEL` keeps DKMS from building a stale tree against a kernel it was
+  never tested on, which protects normal Wi-Fi. After such an upgrade, re-run
+  `sudo ./install.sh` (it fetches the matching stable source and applies the newest
+  patch); if the patch does not apply, port it by hand using the anchors below and save
+  it as `patches/ath11k-wcn6855-monitor-<new version>.patch`.
+- **Fallback is safe:** if the DKMS build is absent or fails, the kernel keeps its
+  in-tree `ath11k`, so normal Wi-Fi works (only monitor mode is unavailable).
+
+**Secure Boot / MOK.** On the test machine Secure Boot is off, so no module signing or
+MOK enrollment is needed. If Secure Boot is ever enabled, the DKMS module must be signed
+and its key enrolled (`mokutil --import /var/lib/dkms/mok.pub`, confirm at the next
+reboot) or the kernel will refuse to load the unsigned module and Wi-Fi falls back to
+the signed in-tree driver.
+
+**Default TX parameters.** As of the data/control TX default-on change,
+`monitor_tx_data` defaults to `1` (`ATH11K_MON_TX_DATA_VDEV_META`) and `monitor_tx_ctl`
+to `1` (`ATH11K_MON_TX_CTL_WMI`) in `core.c`. Regulatory enforcement in
+`ath11k_mac_mgmt_tx_vdev` (per-frame reject of `DISABLED`/`NO_IR`/`RADAR`) is unchanged,
+so default-on still transmits only where the regdomain allows. This default is
+experimental and needs an on-hardware test after a reboot before being relied on.
+
 ## The changes, one by one
 
 ### 1. Enable monitor (`core.c`, `ath11k_hw_params[]`)
