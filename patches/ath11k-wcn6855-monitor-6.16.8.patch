@@ -241,25 +241,25 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/dp_rx.c b/drivers/net
  		dev_kfree_skb_any(skb);
  	}
  
-@@ -2353,7 +2354,7 @@
- 				     rate_mcs);
+@@ -2354,6 +2355,8 @@
  			break;
  		}
--		rx_status->nss = nss;
-+		rx_status->nss = nss ? nss : 1; /* desc may carry 0 (WCN6855 monitor) */
+ 		rx_status->nss = nss;
++		if (!rx_status->nss)
++			rx_status->nss = 1; /* desc may carry 0 (WCN6855 monitor) */
  		if (sgi)
  			rx_status->enc_flags |= RX_ENC_FLAG_SHORT_GI;
  		rx_status->bw = ath11k_mac_bw_to_mac80211_bw(bw);
-@@ -2370,7 +2371,7 @@
- 			break;
+@@ -2371,6 +2374,8 @@
  		}
  		rx_status->encoding = RX_ENC_HE;
--		rx_status->nss = nss;
-+		rx_status->nss = nss ? nss : 1; /* desc may carry 0 (WCN6855 monitor) */
+ 		rx_status->nss = nss;
++		if (!rx_status->nss)
++			rx_status->nss = 1; /* desc may carry 0 (WCN6855 monitor) */
  		rx_status->he_gi = ath11k_mac_he_gi_to_nl80211_he_gi(sgi);
  		rx_status->bw = ath11k_mac_bw_to_mac80211_bw(bw);
  		break;
-@@ -2659,6 +2660,11 @@
+@@ -2659,6 +2664,11 @@
  				   cookie);
  		mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, cookie);
  
@@ -271,7 +271,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/dp_rx.c b/drivers/net
  		if (unlikely(buf_id == 0))
  			continue;
  
-@@ -2677,9 +2683,10 @@
+@@ -2677,9 +2687,10 @@
  		spin_unlock_bh(&rx_ring->idr_lock);
  
  		rxcb = ATH11K_SKB_RXCB(msdu);
@@ -285,7 +285,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/dp_rx.c b/drivers/net
  
  		num_buffs_reaped[mac_id]++;
  
-@@ -3770,9 +3777,10 @@
+@@ -3770,9 +3781,10 @@
  	spin_unlock_bh(&rx_ring->idr_lock);
  
  	rxcb = ATH11K_SKB_RXCB(msdu);
@@ -299,7 +299,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/dp_rx.c b/drivers/net
  
  	if (drop) {
  		dev_kfree_skb_any(msdu);
-@@ -3893,6 +3901,7 @@
+@@ -3893,6 +3905,7 @@
  
  			mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID,
  					   msdu_cookies[i]);
@@ -307,7 +307,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/dp_rx.c b/drivers/net
  
  			ar = ab->pdevs[mac_id].ar;
  
-@@ -4167,6 +4176,7 @@
+@@ -4167,6 +4180,7 @@
  
  		buf_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_BUF_ID, err_info.cookie);
  		mac_id = FIELD_GET(DP_RXDMA_BUF_COOKIE_PDEV_ID, err_info.cookie);
@@ -315,7 +315,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/dp_rx.c b/drivers/net
  
  		ar = ab->pdevs[mac_id].ar;
  		rx_ring = &ar->dp.rx_refill_buf_ring;
-@@ -4184,9 +4194,10 @@
+@@ -4184,9 +4198,10 @@
  		spin_unlock_bh(&rx_ring->idr_lock);
  
  		rxcb = ATH11K_SKB_RXCB(msdu);
@@ -329,7 +329,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/dp_rx.c b/drivers/net
  
  		num_buffs_reaped[mac_id]++;
  		total_num_buffs_reaped++;
-@@ -4310,9 +4321,14 @@
+@@ -4310,9 +4325,14 @@
  			spin_unlock_bh(&rx_ring->idr_lock);
  
  			rxcb = ATH11K_SKB_RXCB(skb);
@@ -347,7 +347,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/dp_rx.c b/drivers/net
  			dev_kfree_skb_any(skb);
  
  			num_buf_freed++;
-@@ -5040,11 +5056,26 @@
+@@ -5040,11 +5060,26 @@
  	u8 *ptr = NULL;
  
  	rxs->flag |= RX_FLAG_MACTIME_START;
@@ -1424,21 +1424,13 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  	ath11k_dbg(ar->ab, ATH11K_DBG_MAC, "monitor vdev %i stopped\n",
  		   ar->monitor_vdev_id);
  
-@@ -1037,7 +1674,6 @@
- 	struct ath11k_pdev *pdev = ar->pdev;
- 	struct vdev_create_params param = {};
- 	int bit, ret;
--	u8 tmp_addr[6] = {0};
- 	u16 nss;
- 
- 	lockdep_assert_held(&ar->conf_mutex);
-@@ -1068,11 +1704,13 @@
+@@ -1068,11 +1705,14 @@
  		param.chains[NL80211_BAND_5GHZ].rx = ar->num_rx_chains;
  	}
  
--	ret = ath11k_wmi_vdev_create(ar, tmp_addr, &param);
-+	ath11k_mac_monitor_internal_addr(ar, ar->monitor_vdev_addr);
-+	ret = ath11k_wmi_vdev_create(ar, ar->monitor_vdev_addr, &param);
++	ath11k_mac_monitor_internal_addr(ar, tmp_addr);
++	ether_addr_copy(ar->monitor_vdev_addr, tmp_addr);
+ 	ret = ath11k_wmi_vdev_create(ar, tmp_addr, &param);
  	if (ret) {
  		ath11k_warn(ar->ab, "failed to request monitor vdev %i creation: %d\n",
  			    ar->monitor_vdev_id, ret);
@@ -1447,7 +1439,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  		return ret;
  	}
  
-@@ -1105,6 +1743,7 @@
+@@ -1105,6 +1745,7 @@
  err_vdev_del:
  	ath11k_wmi_vdev_delete(ar, ar->monitor_vdev_id);
  	ar->monitor_vdev_id = -1;
@@ -1455,7 +1447,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  	return ret;
  }
  
-@@ -1139,6 +1778,7 @@
+@@ -1139,6 +1780,7 @@
  		ar->ab->free_vdev_map |= 1LL << (ar->monitor_vdev_id);
  		ar->num_created_vdevs--;
  		ar->monitor_vdev_id = -1;
@@ -1463,7 +1455,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  		clear_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags);
  	}
  
-@@ -5973,12 +6613,10 @@
+@@ -5973,12 +6615,10 @@
  	return 0;
  }
  
@@ -1477,7 +1469,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  	num_mgmt = atomic_dec_if_positive(&ar->num_pending_mgmt_tx);
  
  	if (num_mgmt < 0)
-@@ -5988,6 +6626,12 @@
+@@ -5988,6 +6628,12 @@
  		wake_up(&ar->txmgmt_empty_waitq);
  }
  
@@ -1490,7 +1482,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  static void ath11k_mac_tx_mgmt_free(struct ath11k *ar, int buf_id)
  {
  	struct sk_buff *msdu;
-@@ -6040,6 +6684,8 @@
+@@ -6040,6 +6686,8 @@
  	enum hal_encrypt_type enctype;
  	unsigned int mic_len;
  	dma_addr_t paddr;
@@ -1499,7 +1491,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  	int buf_id;
  	int ret;
  
-@@ -6080,12 +6726,46 @@
+@@ -6080,12 +6728,46 @@
  
  	ATH11K_SKB_CB(skb)->paddr = paddr;
  
@@ -1547,7 +1539,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  	return 0;
  
  err_unmap_buf:
-@@ -6099,6 +6779,327 @@
+@@ -6099,6 +6781,327 @@
  	return ret;
  }
  
@@ -1875,7 +1867,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  static void ath11k_mgmt_over_wmi_tx_purge(struct ath11k *ar)
  {
  	struct sk_buff *skb;
-@@ -6113,24 +7114,38 @@
+@@ -6113,24 +7116,38 @@
  	struct ath11k_skb_cb *skb_cb;
  	struct ath11k_vif *arvif;
  	struct sk_buff *skb;
@@ -1917,7 +1909,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  			} else {
  				ath11k_dbg(ar->ab, ATH11K_DBG_MAC,
  					   "tx mgmt frame, vdev_id %d\n",
-@@ -6145,6 +7160,13 @@
+@@ -6145,6 +7162,13 @@
  		}
  		mutex_unlock(&ar->conf_mutex);
  	}
@@ -1931,7 +1923,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  }
  
  static int ath11k_mac_mgmt_tx(struct ath11k *ar, struct sk_buff *skb,
-@@ -6179,6 +7201,52 @@
+@@ -6179,6 +7203,52 @@
  	return 0;
  }
  
@@ -1984,7 +1976,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  static void ath11k_mac_op_tx(struct ieee80211_hw *hw,
  			     struct ieee80211_tx_control *control,
  			     struct sk_buff *skb)
-@@ -6198,6 +7266,25 @@
+@@ -6198,6 +7268,25 @@
  	memset(skb_cb, 0, sizeof(*skb_cb));
  	skb_cb->vif = vif;
  
@@ -2010,7 +2002,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  	if (key) {
  		skb_cb->cipher = key->cipher;
  		skb_cb->flags |= ATH11K_SKB_CIPHER_SET;
-@@ -6377,6 +7464,7 @@
+@@ -6377,6 +7466,7 @@
  	ath11k_reg_update_chan_list(ar, false);
  
  	ar->num_started_vdevs = 0;
@@ -2018,7 +2010,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  	ar->num_created_vdevs = 0;
  	ar->num_peers = 0;
  	ar->allocated_vdev_map = 0;
-@@ -6826,6 +7914,7 @@
+@@ -6826,6 +7916,7 @@
  	case NL80211_IFTYPE_MONITOR:
  		arvif->vdev_type = WMI_VDEV_TYPE_MONITOR;
  		ar->monitor_vdev_id = bit;
@@ -2026,7 +2018,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  		break;
  	case NL80211_IFTYPE_P2P_DEVICE:
  		arvif->vdev_type = WMI_VDEV_TYPE_STA;
-@@ -6968,6 +8057,8 @@
+@@ -6968,6 +8059,8 @@
  
  	ath11k_dp_vdev_tx_attach(ar, arvif);
  
@@ -2035,7 +2027,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  	if (vif->type != NL80211_IFTYPE_MONITOR &&
  	    test_bit(ATH11K_FLAG_MONITOR_CONF_ENABLED, &ar->monitor_flags)) {
  		ret = ath11k_mac_monitor_vdev_create(ar);
-@@ -7021,6 +8112,32 @@
+@@ -7021,6 +8114,32 @@
  	return 0;
  }
  
@@ -2068,7 +2060,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  static void ath11k_mac_op_remove_interface(struct ieee80211_hw *hw,
  					   struct ieee80211_vif *vif)
  {
-@@ -7038,6 +8155,8 @@
+@@ -7038,6 +8157,8 @@
  	ath11k_dbg(ab, ATH11K_DBG_MAC, "remove interface (vdev %d)\n",
  		   arvif->vdev_id);
  
@@ -2077,7 +2069,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  	ret = ath11k_spectral_vif_stop(arvif);
  	if (ret)
  		ath11k_warn(ab, "failed to stop spectral for vdev %i: %d\n",
-@@ -7063,6 +8182,7 @@
+@@ -7063,6 +8184,7 @@
  	if (arvif->vdev_type == WMI_VDEV_TYPE_MONITOR) {
  		clear_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags);
  		ar->monitor_vdev_id = -1;
@@ -2085,7 +2077,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  	} else if (test_bit(ATH11K_FLAG_MONITOR_VDEV_CREATED, &ar->monitor_flags) &&
  		   !test_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags)) {
  		ret = ath11k_mac_monitor_vdev_delete(ar);
-@@ -7077,6 +8197,8 @@
+@@ -7077,6 +8199,8 @@
  	list_del(&arvif->list);
  	spin_unlock_bh(&ar->data_lock);
  
@@ -2094,7 +2086,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  	ath11k_peer_cleanup(ar, arvif->vdev_id);
  
  	idr_for_each(&ar->txmgmt_idr,
-@@ -8101,6 +9223,17 @@
+@@ -8101,6 +9225,17 @@
  	}
  
  	if (arvif->vdev_type == WMI_VDEV_TYPE_MONITOR) {
@@ -2112,7 +2104,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  		ret = ath11k_mac_monitor_start(ar);
  		if (ret) {
  			ath11k_warn(ar->ab, "failed to start monitor during vif channel context assignment: %d",
-@@ -8153,7 +9286,6 @@
+@@ -8153,7 +9288,6 @@
  	struct ath11k *ar = hw->priv;
  	struct ath11k_base *ab = ar->ab;
  	struct ath11k_vif *arvif = ath11k_vif_to_arvif(vif);
@@ -2120,7 +2112,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  	int ret;
  
  	mutex_lock(&ar->conf_mutex);
-@@ -8162,15 +9294,6 @@
+@@ -8162,15 +9296,6 @@
  		   "chanctx unassign ptr %p vdev_id %i\n",
  		   ctx, arvif->vdev_id);
  
@@ -2136,7 +2128,7 @@ diff '--color=auto' -ruN a/drivers/net/wireless/ath/ath11k/mac.c b/drivers/net/w
  	if (arvif->vdev_type == WMI_VDEV_TYPE_MONITOR) {
  		ret = ath11k_mac_monitor_stop(ar);
  		if (ret) {
-@@ -10627,6 +11750,14 @@
+@@ -10627,6 +11752,14 @@
  		clear_bit(ATH11K_FLAG_MONITOR_STARTED, &ar->monitor_flags);
  
  		ar->monitor_vdev_id = -1;
